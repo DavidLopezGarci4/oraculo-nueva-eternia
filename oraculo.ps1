@@ -262,9 +262,47 @@ function Invoke-DeployCloud {
     }
 
     Write-Host "Conectando a Oracle Cloud y ejecutando actualizacion..." -ForegroundColor Yellow
-    $RemoteCmd = 'set -e; cd ~/oraculo-nueva-eternia; echo "[1/5] Reparando permisos de ./data y limpiando exports antiguos..."; sudo chown -R $(id -u):$(id -g) data 2>/dev/null || true; sudo rm -f data/temp_exports/*.xlsx 2>/dev/null || true; echo "[2/5] Sincronizando codigo con GitHub (origin/main)..."; git fetch origin main; git reset --hard origin/main; git log -1 --oneline; echo "[3/5] Reconstruyendo y recreando contenedores de produccion..."; sudo docker compose -f docker-compose.prod.yml up -d --build --force-recreate --remove-orphans; echo "[4/5] Estado de contenedores activos:"; sudo docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"; echo "[5/5] Verificando nuevo generador Excel dentro de oraculo_backend_prod..."; sudo docker exec oraculo_backend_prod python -c "import inspect; from src.application.services.guardian_service import GuardianService; src = inspect.getsource(GuardianService.export_collection_to_excel); print(\"CatalogExcelService activo:\", \"CatalogExcelService\" in src)"'
-    
-    ssh -i "$KeyPath" "$Server" "$RemoteCmd"
+    # Codificamos el script remoto en Base64 ASCII (LF) para evitar que Windows PowerShell 5.1
+    # elimine comillas dobles o rompa parentesis al invocar el binario nativo ssh.exe.
+    $RemoteScript = @'
+set -e
+cd ~/oraculo-nueva-eternia
+echo "[1/5] Reparando permisos de ./data y limpiando exports antiguos..."
+sudo chown -R "$(id -u):$(id -g)" data 2>/dev/null || true
+sudo rm -f data/temp_exports/*.xlsx 2>/dev/null || true
+
+echo "[2/5] Espacio en disco y sincronizacion con GitHub - origin/main..."
+df -h /
+git fetch origin main
+git reset --hard origin/main
+git log -1 --oneline
+
+echo "[3/5] Reconstruyendo y recreando contenedores de produccion..."
+sudo docker compose -f docker-compose.prod.yml up -d --build --force-recreate --remove-orphans
+
+echo "[4/5] Estado de contenedores activos:"
+sudo docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"
+
+echo "[5/5] Verificando nuevo generador Excel y conexion BD en oraculo_backend_prod..."
+sudo docker exec oraculo_backend_prod python -c '
+import inspect
+from src.application.services.guardian_service import GuardianService
+from src.infrastructure.database_cloud import SessionCloud, engine_cloud
+from src.domain.models import ProductModel
+ok = "CatalogExcelService" in inspect.getsource(GuardianService.export_collection_to_excel)
+print("CatalogExcelService activo:", ok)
+print("Motor BD:", engine_cloud.url.drivername)
+with SessionCloud() as db:
+    mod = db.query(ProductModel).filter(ProductModel.is_vintage.is_not(True)).count()
+    vint = db.query(ProductModel).filter(ProductModel.is_vintage.is_(True)).count()
+    print(f"Productos en BD -> Modernos: {mod} | Vintage: {vint}")
+assert ok, "GuardianService aun no usa CatalogExcelService"
+'
+'@
+    $RemoteScriptUnix = ($RemoteScript -replace "`r`n", "`n").Trim() + "`n"
+    $EncodedCmd = [Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes($RemoteScriptUnix))
+
+    ssh -i "$KeyPath" "$Server" "echo $EncodedCmd | base64 -d | bash"
     $DeployExit = $LASTEXITCODE
     
     Write-Host ""
