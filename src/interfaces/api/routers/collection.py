@@ -172,6 +172,7 @@ def export_excel(user_id: int = 1, current_user: UserModel = Depends(get_current
             path=file_path,
             filename=os.path.basename(file_path),
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
         )
     except Exception as e:
         logger.error(f"Excel Export failed: {e}")
@@ -194,6 +195,7 @@ def export_excel_vintage(user_id: int = 1, current_user: UserModel = Depends(get
             path=file_path,
             filename=os.path.basename(file_path),
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
         )
     except Exception as e:
         logger.error(f"Excel Vintage Export failed: {e}")
@@ -217,6 +219,7 @@ def export_sqlite(user_id: int = 1, current_user: UserModel = Depends(get_curren
             path=file_path,
             filename=os.path.basename(file_path),
             media_type="application/x-sqlite3",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
         )
     except Exception as e:
         logger.error(f"SQLite Export failed: {e}")

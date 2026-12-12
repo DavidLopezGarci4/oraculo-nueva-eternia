@@ -262,7 +262,7 @@ function Invoke-DeployCloud {
     }
 
     Write-Host "Conectando a Oracle Cloud y ejecutando actualizacion..." -ForegroundColor Yellow
-    $RemoteCmd = "cd ~/oraculo-nueva-eternia && git reset --hard origin/main && git pull origin main && sudo docker compose -f docker-compose.prod.yml up -d --build"
+    $RemoteCmd = 'set -e; cd ~/oraculo-nueva-eternia; sudo chown -R $(id -u):$(id -g) data 2>/dev/null || true; sudo rm -f data/temp_exports/*.xlsx 2>/dev/null || true; git fetch origin main; git reset --hard origin/main; echo "Commit desplegado:"; git log -1 --oneline; sudo docker compose -f docker-compose.prod.yml up -d --build --force-recreate'
     
     ssh -i "$KeyPath" "$Server" "$RemoteCmd"
     
