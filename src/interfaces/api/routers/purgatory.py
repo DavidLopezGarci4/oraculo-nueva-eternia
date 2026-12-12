@@ -724,17 +724,27 @@ def unlink_offer(offer_id: int):
 
 @router.post("/api/offers/{offer_id}/relink", response_model=StatusMessageOutput, dependencies=[Depends(verify_api_key)])
 def relink_offer(offer_id: int, request: RelinkOfferRequest):
+    from src.application.services.catalog_consolidation_service import (
+        consolidate_duplicate_offers_for_product,
+        sync_product_market_stats_in_session,
+    )
+    from src.core.url_utils import normalize_url
+
     with SessionCloud() as db:
         offer = db.query(OfferModel).filter(OfferModel.id == offer_id).first()
         if not offer:
             raise HTTPException(status_code=404, detail="Oferta no encontrada")
 
-        old_product_name = offer.product.name if offer.product else "Desconocido"
+        old_product = offer.product
+        old_product_name = old_product.name if old_product else "Desconocido"
         new_product = db.query(ProductModel).filter(ProductModel.id == request.target_product_id).first()
         if not new_product:
             raise HTTPException(status_code=404, detail="Producto destino no encontrado")
 
+        norm_url = normalize_url(offer.url or "") or offer.url
+        offer.url = norm_url
         offer.product_id = new_product.id
+        offer.is_vintage = bool(new_product.is_vintage)
 
         user_location = "ES"
         user = db.query(UserModel).filter(UserModel.id == 1).first()
@@ -745,12 +755,17 @@ def relink_offer(offer_id: int, request: RelinkOfferRequest):
         is_wish = any(ci.owner_id == 1 and not ci.acquired for ci in new_product.collection_items)
         offer.opportunity_score = DealScorer.calculate_score(new_product, landed_p, is_wish)
 
-        db.query(ProductAliasModel).filter(ProductAliasModel.source_url == offer.url).delete()
-        new_alias = ProductAliasModel(product_id=new_product.id, source_url=offer.url, confirmed=True)
+        db.flush()
+        consolidate_duplicate_offers_for_product(db, new_product.id)
+
+        db.query(ProductAliasModel).filter(
+            ProductAliasModel.source_url.in_([ u for u in {offer.url, norm_url} if u ])
+        ).delete(synchronize_session=False)
+        new_alias = ProductAliasModel(product_id=new_product.id, source_url=norm_url, confirmed=True)
         db.add(new_alias)
 
         history = OfferHistoryModel(
-            offer_url=offer.url,
+            offer_url=norm_url,
             product_name=new_product.name,
             shop_name=offer.shop_name,
             price=offer.price,
@@ -762,6 +777,10 @@ def relink_offer(offer_id: int, request: RelinkOfferRequest):
             }),
         )
         db.add(history)
+
+        if old_product and old_product.id != new_product.id:
+            sync_product_market_stats_in_session(db, old_product)
+        sync_product_market_stats_in_session(db, new_product)
 
         db.commit()
         _invalidate_link_memory()

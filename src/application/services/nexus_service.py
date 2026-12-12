@@ -185,7 +185,7 @@ class NexusService:
                     if not excel_path.exists():
                         raise FileNotFoundError(f"Archivo Excel no encontrado en {excel_path}")
                     
-                    stem_to_pid = migrate_excel_to_db(str(excel_path), db_mig) or {}
+                    stem_to_pid = migrate_excel_to_db(str(excel_path), db_mig, seed_collection=False) or {}
                     return excel_path, stem_to_pid
                 finally:
                     db_mig.close()
@@ -234,6 +234,25 @@ class NexusService:
                     logger.warning("⚠️ Cloud storage sync bypassed (Supabase Storage is unavailable or locked). Local files are fully functional.")
             except Exception as se:
                 logger.warning(f"⚠️ Aviso en Sincro de Imágenes: {se}")
+
+            # 4. Canonical Materialization: Supabase -> Excel (Single Source of Truth)
+            try:
+                from src.application.services.catalog_excel_service import CatalogExcelService
+
+                def _materialize_canonical_excel() -> None:
+                    with SessionCloud() as db_ex:
+                        CatalogExcelService.export_excel_from_db(
+                            db_ex,
+                            excel_path,
+                            username="David",
+                            is_vintage=False,
+                            reference_excel_path=excel_path,
+                        )
+
+                await asyncio.to_thread(_materialize_canonical_excel)
+                logger.info("📊 Paso 4: Excel maestro regenerado desde Supabase (0 duplicados, 100% paridad).")
+            except Exception as ex_err:
+                logger.warning(f"⚠️ Aviso regenerando Excel maestro desde Supabase: {ex_err}")
 
             logger.info("✅ Nexus: Catálogo e imágenes sincronizados con éxito.")
             

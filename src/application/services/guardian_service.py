@@ -36,6 +36,7 @@ class GuardianService:
                     "owner_id": item.owner_id,
                     "acquired": item.acquired,
                     "condition": item.condition,
+                    "grading": item.grading,
                     "purchase_price": item.purchase_price,
                     "notes": item.notes,
                     "acquired_at": item.acquired_at.isoformat() if item.acquired_at else None
@@ -86,6 +87,7 @@ class GuardianService:
                         owner_id=entry["owner_id"],
                         acquired=entry["acquired"],
                         condition=entry.get("condition", "MOC"),
+                        grading=entry.get("grading", 10.0),
                         purchase_price=entry.get("purchase_price"),
                         notes=f"[RESTORER] {entry.get('notes', '')}",
                         acquired_at=datetime.fromisoformat(entry["acquired_at"]) if entry.get("acquired_at") else datetime.now()
@@ -104,82 +106,66 @@ class GuardianService:
     @staticmethod
     def export_collection_to_excel(db: Session, user_id: int) -> str:
         """
-        Generates a fresh Excel export of the user's collection.
-        If it's David, it syncs the Master MOTU Excel.
-        Returns the path to the generated file.
+        Generates a fresh, canonical, duplicate-free Excel export of the user's Modern collection
+        directly from Supabase (`ProductModel` + user's `CollectionItemModel`).
         """
+        from src.application.services.catalog_excel_service import CatalogExcelService
         from src.domain.models import UserModel
-        from scripts.sync_excel_from_db import get_db_collection_status, sync_excel_from_db
-        import shutil
-        import tempfile
 
         user = db.query(UserModel).filter(UserModel.id == user_id).first()
-        username = user.username if user else "David"
+        username = user.username if user else f"user_{user_id}"
+        safe_username = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in username) or f"user_{user_id}"
 
-        # 1. Capture DB state
-        status_map = get_db_collection_status(db, username)
-
-        # 2. Prepare Template
         project_root = Path(__file__).resolve().parent.parent.parent.parent
         master_excel = project_root / "data" / "MOTU" / "lista_MOTU.xlsx"
-        
-        if not master_excel.exists():
-             # Fallback if master doesn't exist (e.g. fresh install)
-             # In a real app, we'd have a base template
-             logger.error("Master Excel template not found for export.")
-             raise FileNotFoundError("Master Excel template not found.")
 
-        # Create a temp copy for export
         temp_dir = Path("data/temp_exports")
         temp_dir.mkdir(parents=True, exist_ok=True)
-        export_filename = f"Coleccion_{username}_{datetime.now().strftime('%Y%m%d')}.xlsx"
+        export_filename = f"Coleccion_{safe_username}_{datetime.now().strftime('%Y%m%d')}.xlsx"
         export_path = temp_dir / export_filename
 
-        shutil.copy2(master_excel, export_path)
+        CatalogExcelService.export_excel_from_db(
+            db,
+            export_path,
+            user_id=user.id if user else user_id,
+            is_vintage=False,
+            reference_excel_path=master_excel if master_excel.exists() else None,
+        )
 
-        # 3. Apply Precision Sync to the copy
-        sync_excel_from_db(str(export_path), status_map)
-
-        logger.info(f"🛡️ Guardian: Excel export ready for user {username} at {export_path}")
+        logger.info(f"🛡️ Guardian: Canonical Excel export ready for user {username} at {export_path}")
         return str(export_path)
 
     @staticmethod
     def export_vintage_collection_to_excel(db: Session, user_id: int) -> str:
         """
-        Generates a fresh Excel export of the user's Vintage collection.
-        If it's David, it syncs the Master Vintage Excel.
-        Returns the path to the generated file.
+        Generates a fresh, canonical, duplicate-free Excel export of the user's Vintage collection
+        directly from Supabase (`ProductModel` + user's `CollectionItemModel`).
+        Works even when `lista_vintage.xlsx` is not present on local disk.
         """
+        from src.application.services.catalog_excel_service import CatalogExcelService
         from src.domain.models import UserModel
-        from scripts.sync_excel_from_db import get_db_collection_status, sync_excel_from_db
-        import shutil
 
         user = db.query(UserModel).filter(UserModel.id == user_id).first()
-        username = user.username if user else "David"
+        username = user.username if user else f"user_{user_id}"
+        safe_username = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in username) or f"user_{user_id}"
 
-        # 1. Capture DB state
-        status_map = get_db_collection_status(db, username)
-
-        # 2. Prepare Template
         project_root = Path(__file__).resolve().parent.parent.parent.parent
         master_excel = project_root / "data" / "MOTU" / "lista_vintage.xlsx"
-        
-        if not master_excel.exists():
-             logger.error("Master Vintage Excel template not found for export.")
-             raise FileNotFoundError("Master Vintage Excel template not found.")
 
-        # Create a temp copy for export
         temp_dir = Path("data/temp_exports")
         temp_dir.mkdir(parents=True, exist_ok=True)
-        export_filename = f"Coleccion_Vintage_{username}_{datetime.now().strftime('%Y%m%d')}.xlsx"
+        export_filename = f"Coleccion_Vintage_{safe_username}_{datetime.now().strftime('%Y%m%d')}.xlsx"
         export_path = temp_dir / export_filename
 
-        shutil.copy2(master_excel, export_path)
+        CatalogExcelService.export_excel_from_db(
+            db,
+            export_path,
+            user_id=user.id if user else user_id,
+            is_vintage=True,
+            reference_excel_path=master_excel if master_excel.exists() else None,
+        )
 
-        # 3. Apply Precision Sync to the copy
-        sync_excel_from_db(str(export_path), status_map)
-
-        logger.info(f"🛡️ Guardian: Vintage Excel export ready for user {username} at {export_path}")
+        logger.info(f"🛡️ Guardian: Canonical Vintage Excel export ready for user {username} at {export_path}")
         return str(export_path)
 
     @staticmethod

@@ -559,15 +559,38 @@ class ScrapingPipeline:
             }
             existing_pending_urls = set(existing_pending.keys())
             # 3. Active Offers (Linked) - Eager load product + collection_items to eliminate N+1
-            existing_offers = {
-                o.url: o
-                for o in db.query(OfferModel)
+            matched_offer_rows = (
+                db.query(OfferModel)
                 .options(
                     joinedload(OfferModel.product).selectinload(ProductModel.collection_items),
                 )
                 .filter(OfferModel.url.in_(incoming_urls))
+                .order_by(OfferModel.id.asc())
                 .all()
-            }
+            )
+            seen_url_pids: dict[str, int] = {}
+            dup_pids_to_heal: set[int] = set()
+            for o in matched_offer_rows:
+                if o.url in seen_url_pids and o.product_id and seen_url_pids[o.url] == o.product_id:
+                    dup_pids_to_heal.add(o.product_id)
+                elif o.product_id:
+                    seen_url_pids[o.url] = o.product_id
+            if dup_pids_to_heal:
+                from src.application.services.catalog_consolidation_service import (
+                    consolidate_duplicate_offers_for_product,
+                )
+                for dpid in dup_pids_to_heal:
+                    consolidate_duplicate_offers_for_product(db, dpid)
+                matched_offer_rows = (
+                    db.query(OfferModel)
+                    .options(
+                        joinedload(OfferModel.product).selectinload(ProductModel.collection_items),
+                    )
+                    .filter(OfferModel.url.in_(incoming_urls))
+                    .order_by(OfferModel.id.asc())
+                    .all()
+                )
+            existing_offers = {o.url: o for o in matched_offer_rows}
             # 3b. Preload latest PriceHistoryModel.recorded_at for existing_offers in 1 grouped query
             last_history_map: dict[int, datetime | None] = {}
             if existing_offers:

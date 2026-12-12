@@ -182,7 +182,7 @@ class NexusVintageService:
                     if not excel_path.exists():
                         raise FileNotFoundError(f"Archivo Excel Vintage no encontrado en {excel_path}")
                     
-                    stem_to_pid = migrate_excel_to_db(str(excel_path), db_mig) or {}
+                    stem_to_pid = migrate_excel_to_db(str(excel_path), db_mig, seed_collection=False) or {}
                     return excel_path, stem_to_pid
                 finally:
                     db_mig.close()
@@ -216,6 +216,25 @@ class NexusVintageService:
                     logger.warning("⚠️ Cloud storage sync bypassed (Supabase Storage is unavailable or locked). Local files are fully functional.")
             except Exception as se:
                 logger.warning(f"⚠️ Aviso en Sincro de Imágenes Vintage: {se}")
+
+            # 4. Canonical Materialization: Supabase -> Vintage Excel
+            try:
+                from src.application.services.catalog_excel_service import CatalogExcelService
+
+                def _materialize_canonical_vintage_excel() -> None:
+                    with SessionCloud() as db_ex:
+                        CatalogExcelService.export_excel_from_db(
+                            db_ex,
+                            excel_path,
+                            username="David",
+                            is_vintage=True,
+                            reference_excel_path=excel_path,
+                        )
+
+                await asyncio.to_thread(_materialize_canonical_vintage_excel)
+                logger.info("📊 Paso 4: Excel Vintage maestro regenerado desde Supabase.")
+            except Exception as ex_err:
+                logger.warning(f"⚠️ Aviso regenerando Excel Vintage desde Supabase: {ex_err}")
 
             logger.info("✅ Nexus Vintage: Catálogo e imágenes sincronizados con éxito.")
             

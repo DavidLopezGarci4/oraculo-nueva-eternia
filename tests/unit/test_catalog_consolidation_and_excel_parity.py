@@ -1,0 +1,694 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import openpyxl
+import pandas as pd
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
+
+from scripts.phase0_migration import migrate_excel_to_db
+from src.application.services.catalog_consolidation_service import (
+    CatalogDiscrepancyAuditor,
+    clean_barcode_string,
+    consolidate_all_duplicate_offers,
+    merge_products_atomic,
+    resolve_canonical_af411_id,
+)
+from src.application.services.catalog_excel_service import CatalogExcelService
+from src.application.services.excel_manager import ExcelManager
+from src.application.services.guardian_service import GuardianService
+from src.domain.models import (
+    Base,
+    CollectionItemModel,
+    KaizenInsightModel,
+    OfferModel,
+    PriceHistoryModel,
+    ProductAliasModel,
+    ProductModel,
+    ProductMonthlyStatsModel,
+    UserModel,
+)
+from src.infrastructure.collectors.personal_collection import combine_sections
+
+
+def _make_fk_sqlite_session():
+    engine = create_engine("sqlite:///:memory:")
+
+    @event.listens_for(engine, "connect")
+    def _enable_sqlite_fk(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(bind=engine)
+    return sessionmaker(bind=engine)
+
+
+def test_triple_af411_id_extraction_and_swapped_missing_upc_asin_dedup():
+    # Rescues ID from AF411 image URL even when figure_id is empty or provisional ORIG-*
+    cid1, disc1 = resolve_canonical_af411_id(
+        figure_id="ORIG-9999",
+        image_url="https://www.actionfigure411.com/masters-of-the-universe/images/panthor-version-2-13005.jpg",
+    )
+    assert cid1 == "13005"
+    assert disc1 is False
+
+    # Detects and corrects checkbox discrepancy using verified AF411 image/detail ID
+    cid2, disc2 = resolve_canonical_af411_id(
+        figure_id="99999",
+        image_url="https://www.actionfigure411.com/masters-of-the-universe/images/man-at-arms-movie-13977.jpg",
+        detail_link="https://www.actionfigure411.com/masters-of-the-universe/origins/man-at-arms-movie-13977.php",
+    )
+    assert cid2 == "13977"
+    assert disc2 is True
+
+    assert clean_barcode_string(887961875355.0) == "887961875355"
+    assert clean_barcode_string("887961875355.0") == "887961875355"
+    assert clean_barcode_string("88796187535") == "088796187535"  # Restores stripped leading 0 on 11-digit UPC-A
+
+    # Old workbook had #13977 in Action Figures with wrong swapped UPC, #13225 in Action Figures with valid ASIN,
+    # and cross-subline He-Man #2393 in Action Figures + He-Man #11290 in Thundercats.
+    sections_old = [
+        (
+            "Origins Action Figures Checklist",
+            pd.DataFrame([
+                {
+                    "Adquirido": "Sí",
+                    "Name": "He-Man",
+                    "Wave": "1",
+                    "Year": "2020",
+                    "UPC": "887961875348.0",
+                    "ASIN": "B0896X4M9T",
+                    "Avg": 16.02,
+                    "Currency": "USD",
+                    "Image URL": "https://www.actionfigure411.com/masters-of-the-universe/images/he-man-2393.jpg",
+                    "Figure ID": "2393",
+                },
+                {
+                    "Adquirido": "Sí",
+                    "Name": "Man-At-Arms (Movie)",
+                    "Wave": "",
+                    "Year": "2026",
+                    "UPC": "194735350827",
+                    "ASIN": "",
+                    "Avg": 0.0,
+                    "Currency": "USD",
+                    "Image URL": "https://www.actionfigure411.com/masters-of-the-universe/images/man-at-arms-movie-13977.jpg",
+                    "Figure ID": "13977",
+                },
+                {
+                    "Adquirido": "Sí",
+                    "Name": "Roboto (200x - Cartoon Collection - Deluxe)",
+                    "Wave": "30",
+                    "Year": "2026",
+                    "UPC": "194735333349",
+                    "ASIN": "B0FJ25MN3Z",
+                    "Avg": 29.50,
+                    "Currency": "USD",
+                    "Image URL": "https://www.actionfigure411.com/masters-of-the-universe/images/roboto-13225.jpg",
+                    "Figure ID": "13225",
+                },
+            ]),
+        ),
+        ("Origins Deluxe Checklist", pd.DataFrame()),
+        ("Origins Exclusives Checklist", pd.DataFrame()),
+        ("Thundercats Crossover Checklist", pd.DataFrame()),
+    ]
+
+    # Fresh AF411 scrape moved #13977 to Exclusives (fixing UPC), moved #13225 to Deluxe (renaming & skipping detail ASIN/Avg),
+    # and keeps He-Man in both Origins (#2393) and Thundercats (#11290)
+    sections_new = [
+        (
+            "Origins Action Figures Checklist",
+            pd.DataFrame([
+                {
+                    "Adquirido": "No",
+                    "Name": "He-Man",
+                    "Wave": "1",
+                    "Year": "2020",
+                    "UPC": "",
+                    "ASIN": "",
+                    "Avg": 0.0,
+                    "Currency": "USD",
+                    "Detail Link": "https://www.actionfigure411.com/masters-of-the-universe/origins/he-man-2393.php",
+                    "Figure ID": "2393",
+                }
+            ]),
+        ),
+        (
+            "Origins Deluxe Checklist",
+            pd.DataFrame([
+                {
+                    "Adquirido": "No",
+                    "Name": "Roboto (200x - Cartoon Collection)",
+                    "Wave": "32",
+                    "Year": "2026",
+                    "UPC": "",
+                    "ASIN": "",
+                    "Avg": 0.0,
+                    "Currency": "USD",
+                    "Detail Link": "https://www.actionfigure411.com/masters-of-the-universe/origins-deluxe/roboto-13225.php",
+                    "Figure ID": "",  # Rescued from Detail Link!
+                }
+            ]),
+        ),
+        (
+            "Origins Exclusives Checklist",
+            pd.DataFrame([
+                {
+                    "Adquirido": "No",
+                    "Name": "Man-At-Arms (Movie)",
+                    "Wave": "Target",
+                    "Year": "2026",
+                    "UPC": "194735350858",
+                    "ASIN": "B0H6GPWTKG",
+                    "Avg": 31.0,
+                    "Currency": "USD",
+                    "Detail Link": "https://www.actionfigure411.com/masters-of-the-universe/origins-exclusives/man-at-arms-movie-13977.php",
+                    "Figure ID": "13977",
+                }
+            ]),
+        ),
+        (
+            "Thundercats Crossover Checklist",
+            pd.DataFrame([
+                {
+                    "Adquirido": "No",
+                    "Name": "He-Man",
+                    "Wave": "2",
+                    "Year": "2025",
+                    "UPC": "",
+                    "ASIN": "B0DPQH7LYT",
+                    "Avg": 23.0,
+                    "Currency": "USD",
+                    "Detail Link": "https://www.actionfigure411.com/masters-of-the-universe/thundercats/he-man-11290.php",
+                    "Figure ID": "11290",
+                }
+            ]),
+        ),
+    ]
+
+    merged = dict(combine_sections(sections_new, sections_old))
+
+    # 1. Action Figures now ONLY has He-Man (#2393); #13977 and #13225 vanished from Action Figures!
+    af_df = merged["Origins Action Figures Checklist"]
+    assert list(af_df["Figure ID"]) == ["2393"]
+    assert af_df.iloc[0]["UPC"] == "887961875348"
+
+    # 2. Deluxe has Roboto (#13225) with updated Name & Wave, AND preserved ASIN + Avg from old row!
+    dx_df = merged["Origins Deluxe Checklist"]
+    assert list(dx_df["Figure ID"]) == ["13225"]
+    assert dx_df.iloc[0]["Name"] == "Roboto (200x - Cartoon Collection)"
+    assert dx_df.iloc[0]["ASIN"] == "B0FJ25MN3Z"
+    assert float(dx_df.iloc[0]["Avg"]) == 29.50
+
+    # 3. Exclusives has Man-At-Arms (#13977) with corrected UPC
+    ex_df = merged["Origins Exclusives Checklist"]
+    assert list(ex_df["Figure ID"]) == ["13977"]
+    assert ex_df.iloc[0]["UPC"] == "194735350858"
+    assert ex_df.iloc[0]["ASIN"] == "B0H6GPWTKG"
+
+    # 4. Cross-subline He-Man in Thundercats keeps clean Name 'He-Man' without artificial suffixes
+    tc_df = merged["Thundercats Crossover Checklist"]
+    assert list(tc_df["Figure ID"]) == ["11290"]
+    assert tc_df.iloc[0]["Name"] == "He-Man"
+
+
+def test_atomic_product_merge_preserves_user_collections_prices_monthly_stats_and_dedups_offers():
+    SessionLocal = _make_fk_sqlite_session()
+    now = datetime(2026, 12, 12, 10, 0, 0)
+
+    with SessionLocal() as db:
+        david = UserModel(id=2, username="David", email="d@e.com", hashed_password="pw", role="admin")
+        loan = UserModel(id=5, username="Lo-An", email="l@e.com", hashed_password="pw", role="viewer")
+        db.add_all([david, loan])
+
+        source = ProductModel(
+            name="Bad to the Bone (Temp)",
+            figure_id="ORIG-500",
+            sub_category="Beasts, Vehicles and Playsets",
+            upc="887961111111.0",
+            asin="B0TEMP0001",
+            avg_p2p_price_us=45.0,
+            is_vintage=False,
+        )
+        target = ProductModel(
+            name="Bad to the Bone",
+            figure_id="15000",
+            sub_category="Beasts, Vehicles and Playsets",
+            upc=None,
+            asin=None,
+            avg_p2p_price_us=0.0,
+            is_vintage=False,
+        )
+        db.add_all([source, target])
+        db.flush()
+
+        # User collection items with manual prices, grading, condition & custom notes
+        db.add_all([
+            CollectionItemModel(
+                product_id=source.id,
+                owner_id=david.id,
+                acquired=True,
+                condition="Loose",
+                grading=8.5,
+                purchase_price=38.50,
+                notes="Comprado en feria coleccionismo",
+                acquired_at=now - timedelta(days=30),
+            ),
+            CollectionItemModel(
+                product_id=source.id,
+                owner_id=loan.id,
+                acquired=True,
+                condition="MOC",
+                grading=9.5,
+                purchase_price=29.99,
+                notes="Regalo",
+                acquired_at=now - timedelta(days=20),
+            ),
+            # Target already had a wishlist entry (acquired=False, price=0) for Lo-An
+            CollectionItemModel(
+                product_id=target.id,
+                owner_id=loan.id,
+                acquired=False,
+                condition="MOC",
+                grading=10.0,
+                purchase_price=0.0,
+                notes=None,
+                acquired_at=now - timedelta(days=5),
+            ),
+        ])
+
+        # Duplicate Tradeinn offers across source and target (with trailing slash / query param)
+        o1 = OfferModel(
+            product_id=source.id,
+            shop_name="Tradeinn (Techinn)",
+            price=22.99,
+            min_price=22.99,
+            max_price=22.99,
+            url="https://www.tradeinn.com/techinn/es/bad-to-the-bone/142000/p/",
+            is_available=True,
+            source_type="Retail",
+            first_seen_at=now - timedelta(days=15),
+            last_seen=now - timedelta(days=10),
+        )
+        o2 = OfferModel(
+            product_id=target.id,
+            shop_name="Tradeinn (Techinn)",
+            price=13.99,
+            min_price=13.99,
+            max_price=13.99,
+            url="https://www.tradeinn.com/techinn/es/bad-to-the-bone/142000/p?utm_source=feed",
+            is_available=True,
+            source_type="Retail",
+            first_seen_at=now - timedelta(days=5),
+            last_seen=now,
+        )
+        o3_p2p = OfferModel(
+            product_id=source.id,
+            shop_name="Vinted",
+            price=35.00,
+            min_price=35.00,
+            max_price=35.00,
+            url="https://www.vinted.es/items/999888",
+            is_available=True,
+            source_type="Peer-to-Peer",
+            first_seen_at=now - timedelta(days=3),
+            last_seen=now,
+        )
+        db.add_all([o1, o2, o3_p2p])
+        db.flush()
+
+        db.add_all([
+            PriceHistoryModel(offer_id=o1.id, price=22.99, recorded_at=now - timedelta(days=15)),
+            PriceHistoryModel(offer_id=o2.id, price=13.99, recorded_at=now - timedelta(days=1)),
+            PriceHistoryModel(offer_id=o3_p2p.id, price=35.00, recorded_at=now - timedelta(days=3)),
+        ])
+
+        # ProductMonthlyStats (>6M history) with PRAGMA foreign_keys=ON (ON DELETE CASCADE active!)
+        db.add_all([
+            ProductMonthlyStatsModel(
+                product_id=source.id,
+                year=2025,
+                month=3,
+                source_type="Peer-to-Peer",
+                avg_price=40.0,
+                median_price=40.0,
+                min_price=36.0,
+                max_price=44.0,
+                std_dev_price=2.0,
+                p25_price=38.0,
+                p75_price=42.0,
+                offers_count=4,
+            ),
+            ProductMonthlyStatsModel(
+                product_id=source.id,
+                year=2025,
+                month=4,
+                source_type="Retail",
+                avg_price=20.0,
+                median_price=20.0,
+                min_price=18.0,
+                max_price=22.0,
+                std_dev_price=1.0,
+                p25_price=19.0,
+                p75_price=21.0,
+                offers_count=2,
+            ),
+            ProductMonthlyStatsModel(
+                product_id=target.id,
+                year=2025,
+                month=4,
+                source_type="Retail",
+                avg_price=14.0,
+                median_price=14.0,
+                min_price=14.0,
+                max_price=14.0,
+                std_dev_price=0.0,
+                p25_price=14.0,
+                p75_price=14.0,
+                offers_count=1,
+            ),
+        ])
+        db.commit()
+
+        target_id = target.id
+        merge_products_atomic(db, source.id, target_id, commit=True)
+
+        refreshed = db.query(ProductModel).filter_by(id=target_id).first()
+        assert refreshed is not None
+        assert refreshed.upc == "887961111111"
+        assert refreshed.asin == "B0TEMP0001"
+        assert refreshed.avg_p2p_price_us == 45.0
+        # 80% EU P2P (35.0) + 20% US (45.0) = 37.0
+        assert refreshed.avg_market_price == 37.0
+
+        # Offers: duplicate Tradeinn URL collapsed into 1 row + 1 Vinted row = 2 offers total
+        final_offers = db.query(OfferModel).filter_by(product_id=target_id).all()
+        assert len(final_offers) == 2
+        tradeinn_off = next(o for o in final_offers if "tradeinn" in o.url)
+        assert tradeinn_off.price == 13.99
+        assert tradeinn_off.min_price == 13.99
+        assert tradeinn_off.max_price == 22.99
+        thist = db.query(PriceHistoryModel).filter_by(offer_id=tradeinn_off.id).all()
+        assert sorted(h.price for h in thist) == [13.99, 22.99]
+
+        # Monthly stats: ZERO rows lost to ON DELETE CASCADE! Both 2025-03 and weighted 2025-04 exist
+        mstats = (
+            db.query(ProductMonthlyStatsModel)
+            .filter_by(product_id=target_id)
+            .order_by(ProductMonthlyStatsModel.month.asc())
+            .all()
+        )
+        assert len(mstats) == 2
+        assert mstats[0].month == 3 and mstats[0].offers_count == 4
+        assert mstats[1].month == 4 and mstats[1].offers_count == 3
+        assert mstats[1].min_price == 14.0 and mstats[1].max_price == 22.0
+        assert mstats[1].avg_price == 18.0  # (20*2 + 14*1) / 3
+
+        # User collection items & manual prices 100% preserved!
+        d_col = db.query(CollectionItemModel).filter_by(product_id=target_id, owner_id=david.id).one()
+        assert d_col.acquired is True
+        assert d_col.purchase_price == 38.50
+        assert d_col.condition == "Loose"
+        assert d_col.grading == 8.5
+        assert d_col.notes == "Comprado en feria coleccionismo"
+
+        l_col = db.query(CollectionItemModel).filter_by(product_id=target_id, owner_id=loan.id).one()
+        assert l_col.acquired is True  # Upgraded from wish without losing owned state!
+        assert l_col.purchase_price == 29.99
+        assert l_col.grading == 9.5
+        assert l_col.notes == "Regalo"
+
+
+def test_phase0_migration_protects_eu_market_price_us_benchmarks_and_user_collections(tmp_path):
+    SessionLocal = _make_fk_sqlite_session()
+
+    excel_file = tmp_path / "lista_MOTU.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Origins_Action_Figures_Checklis"
+    ws.append(["Origins Action Figures Checklist"])
+    ws.append([
+        "Adquirido", "Name", "Wave", "Year", "Retail", "Popularity", "Momentum",
+        "ASIN", "UPC", "US MSRP", "Imagen", "Image Path", "Image URL", "Detail Link",
+        "Avg", "Currency", "Figure ID",
+    ])
+    # Row 1: Updated valid row for #13222 (Teela 200x), Adquirido="Sí" in stale Excel even though David deleted it in Fortress!
+    ws.append([
+        "Sí", "Teela (200x - Cartoon Collection)", "32", 2026, "$19.99", 500, 1.1,
+        "", 194735333257.0, 19.99, "Ver Imagen", "", "https://actionfigure411.com/images/teela-13222.jpg",
+        "https://actionfigure411.com/origins/teela-13222.php", 25.00, "USD", 13222,
+    ])
+    # Row 2: Stale duplicate phantom row at bottom of sheet with Avg=0 (previously clobbered avg_p2p_price_us to 0.0!)
+    ws.append([
+        "Sí", "Teela (200x)", "", 2026, "$19.99", 0, 1.0,
+        "B0FHKLMW62", 194735333257.0, 19.99, "", "", "",
+        "https://actionfigure411.com/origins/teela-13222.php", 0.0, "USD", 13222,
+    ])
+    wb.save(excel_file)
+
+    with SessionLocal() as db:
+        david = UserModel(id=2, username="David", email="d@e.com", hashed_password="pw", role="admin")
+        p_kept = ProductModel(name="He-Man", figure_id="2393", sub_category="Origins", is_vintage=False)
+        p_teela = ProductModel(
+            name="Teela (200x)",
+            figure_id="13222",
+            sub_category="Origins",
+            avg_p2p_price_us=0.0,
+            avg_p2p_price_eu=30.0,
+            avg_market_price=0.0,
+            is_vintage=False,
+        )
+        db.add_all([david, p_kept, p_teela])
+        db.flush()
+
+        # David owns He-Man (#2393) with manual price 42.00, and does NOT own Teela (#13222)
+        db.add(
+            CollectionItemModel(
+                product_id=p_kept.id,
+                owner_id=david.id,
+                acquired=True,
+                purchase_price=42.00,
+                condition="MOC",
+                grading=9.0,
+            )
+        )
+        # Teela has an active EU P2P offer at 30.00 EUR
+        db.add(
+            OfferModel(
+                product_id=p_teela.id,
+                shop_name="Wallapop",
+                price=30.0,
+                url="https://es.wallapop.com/item/teela-200x",
+                is_available=True,
+                source_type="Peer-to-Peer",
+            )
+        )
+        db.commit()
+
+        migrate_excel_to_db(str(excel_file), db)
+
+        teela = db.query(ProductModel).filter_by(figure_id="13222").one()
+        assert teela.name == "Teela (200x - Cartoon Collection)"
+        assert teela.variant_name == "32"
+        assert teela.upc == "194735333257"
+        assert teela.asin == "B0FHKLMW62"  # Coalesced from old row when top row had empty ASIN!
+        assert teela.avg_p2p_price_us == 23.0  # 25.00 USD * 0.92, NOT clobbered to 0.0 by bottom row!
+        # Master Nexus 80% EU (30.0) + 20% US (23.0) = 28.60 EUR!
+        assert teela.avg_market_price == 28.6
+
+        # Zombie resurrection prevented: Teela was NOT added to David's collection, and He-Man price 42.00 is intact
+        david_items = db.query(CollectionItemModel).filter_by(owner_id=david.id).all()
+        assert len(david_items) == 1
+        assert david_items[0].product_id == p_kept.id
+        assert david_items[0].purchase_price == 42.00
+
+
+def test_canonical_supabase_to_excel_multiuser_isolation_and_vintage_export(tmp_path, monkeypatch):
+    SessionLocal = _make_fk_sqlite_session()
+
+    with SessionLocal() as db:
+        admin = UserModel(id=1, username="admin", email="a@e.com", hashed_password="pw", role="admin")
+        david = UserModel(id=2, username="David", email="d@e.com", hashed_password="pw", role="admin")
+        loan = UserModel(id=5, username="Lo-An", email="l@e.com", hashed_password="pw", role="viewer")
+        db.add_all([admin, david, loan])
+
+        p_orig_heman = ProductModel(
+            name="He-Man",
+            figure_id="2393",
+            sub_category="Origins",
+            upc="887961875348.0",
+            image_url="https://demo.supabase.co/he-man-2393.webp",
+            is_vintage=False,
+        )
+        p_tc_heman = ProductModel(
+            name="He-Man",
+            figure_id="11290",
+            sub_category="Thundercats Crossover",
+            asin="B0DPQH7LYT",
+            image_url="https://demo.supabase.co/he-man-11290.webp",
+            is_vintage=False,
+        )
+        p_custom = ProductModel(
+            name="Bad to the Bone",
+            figure_id="ORIG-4000",
+            sub_category="BEASTS, VEHICLES AND PLAYSETS",
+            is_vintage=False,
+        )
+        p_vint = ProductModel(
+            name="King Randor",
+            figure_id="3972",
+            sub_category="Masters of the Universe Vintage",
+            is_vintage=True,
+        )
+        db.add_all([p_orig_heman, p_tc_heman, p_custom, p_vint])
+        db.flush()
+
+        # David owns Origins He-Man + Custom; Lo-An owns ONLY Thundercats He-Man + Vintage King Randor
+        db.add_all([
+            CollectionItemModel(product_id=p_orig_heman.id, owner_id=david.id, acquired=True, purchase_price=18.0),
+            CollectionItemModel(product_id=p_custom.id, owner_id=david.id, acquired=True, purchase_price=95.0),
+            CollectionItemModel(product_id=p_tc_heman.id, owner_id=loan.id, acquired=True),
+            CollectionItemModel(product_id=p_vint.id, owner_id=loan.id, acquired=True),
+        ])
+        db.commit()
+
+        david_xlsx = tmp_path / "david.xlsx"
+        loan_xlsx = tmp_path / "loan.xlsx"
+        loan_vint_xlsx = tmp_path / "loan_vintage.xlsx"
+
+        CatalogExcelService.export_excel_from_db(db, david_xlsx, user_id=david.id, is_vintage=False)
+        CatalogExcelService.export_excel_from_db(db, loan_xlsx, user_id=loan.id, is_vintage=False)
+        CatalogExcelService.export_excel_from_db(db, loan_vint_xlsx, user_id=loan.id, is_vintage=True)
+
+        # Verify David's Excel: 3 modern rows across their canonical sheets, 2 'Sí', clean UPC string, web hyperlink
+        wb_d = openpyxl.load_workbook(david_xlsx)
+        ws_orig = wb_d["Origins_Action_Figures_Checklis"]
+        assert ws_orig.cell(3, 1).value == "Sí"
+        assert ws_orig.cell(3, 2).value == "He-Man"
+        assert ws_orig.cell(3, 9).value == "887961875348"  # Text string, no '.0'!
+        assert ws_orig.cell(3, 11).hyperlink is not None
+        assert "https://demo.supabase.co/he-man-2393.webp" in ws_orig.cell(3, 11).hyperlink.target
+
+        ws_tc = wb_d["Thundercats_Crossover_Checklist"]
+        assert ws_tc.cell(3, 1).value == "No"
+        assert ws_tc.cell(3, 2).value == "He-Man"  # Same Name allowed across distinct sub-lines!
+
+        ws_beasts = wb_d["Origins_Beasts_Vehicles_and_Pla"]
+        assert ws_beasts.cell(3, 1).value == "Sí"
+        assert ws_beasts.cell(3, 2).value == "Bad to the Bone"
+        wb_d.close()
+
+        # Verify Lo-An's Modern Excel: 0 leaked 'Sí' from David, only Thundercats He-Man is 'Sí'
+        wb_l = openpyxl.load_workbook(loan_xlsx)
+        assert wb_l["Origins_Action_Figures_Checklis"].cell(3, 1).value == "No"
+        assert wb_l["Origins_Beasts_Vehicles_and_Pla"].cell(3, 1).value == "No"
+        assert wb_l["Thundercats_Crossover_Checklist"].cell(3, 1).value == "Sí"
+        wb_l.close()
+
+        # Verify Lo-An's Vintage Excel works without any disk template!
+        wb_lv = openpyxl.load_workbook(loan_vint_xlsx)
+        ws_v = wb_lv["Masters_of_the_Universe_Vintage"]
+        assert ws_v.cell(3, 1).value == "Sí"
+        assert ws_v.cell(3, 2).value == "King Randor"
+        wb_lv.close()
+
+        # Verify ExcelManager turns deleted Fortress items back to 'No'
+        db.query(CollectionItemModel).filter_by(owner_id=david.id, product_id=p_custom.id).delete()
+        db.commit()
+        mgr = ExcelManager(str(david_xlsx))
+        assert mgr.sync_acquisitions_from_db(david.id, is_vintage=False, db_session=db) is True
+        wb_d2 = openpyxl.load_workbook(david_xlsx)
+        assert wb_d2["Origins_Beasts_Vehicles_and_Pla"].cell(3, 1).value == "No"
+        wb_d2.close()
+
+
+def test_discrepancy_auditor_merges_provisional_and_flags_ambiguous_near_duplicates():
+    SessionLocal = _make_fk_sqlite_session()
+
+    with SessionLocal() as db:
+        david = UserModel(id=2, username="David", email="d@e.com", hashed_password="pw", role="admin")
+        db.add(david)
+
+        # 1. Provisional ORIG-901 matching official #16001 in same sub-line (even without matching UPC/ASIN)
+        prov = ProductModel(name="Shadow Weaver (200x)", figure_id="ORIG-901", sub_category="Origins", is_vintage=False)
+        off_prod = ProductModel(
+            name="Shadow Weaver (200x)",
+            figure_id="16001",
+            sub_category="Origins",
+            upc="194735999999",
+            is_vintage=False,
+        )
+        # 2. Ambiguous collision: two active official IDs with identical Name in same sub-line & missing codes
+        amb1 = ProductModel(name="Mystery Warrior", figure_id="17001", sub_category="Origins Deluxe", is_vintage=False)
+        amb2 = ProductModel(name="Mystery Warrior", figure_id="17002", sub_category="Origins Deluxe", is_vintage=False)
+        # 3. Legitimate distinct series variants ('Cartoon Collection' vs '200x - Cartoon Collection') -> NOT flagged
+        legit1 = ProductModel(name="Stratos (Cartoon Collection)", figure_id="8404", sub_category="Origins", is_vintage=False)
+        legit2 = ProductModel(name="Stratos (200x - Cartoon Collection)", figure_id="12171", sub_category="Origins", is_vintage=False)
+
+        db.add_all([prov, off_prod, amb1, amb2, legit1, legit2])
+        db.flush()
+        db.add(CollectionItemModel(product_id=prov.id, owner_id=david.id, acquired=True, purchase_price=27.50))
+        db.commit()
+
+        res = CatalogDiscrepancyAuditor.audit_and_reconcile(db, is_vintage=False, commit=True)
+        assert len(res["auto_merged"]) == 1
+        assert res["auto_merged"][0]["target_id"] == off_prod.id
+
+        # David's purchase_price moved intact onto #16001
+        col = db.query(CollectionItemModel).filter_by(owner_id=david.id, product_id=off_prod.id).one()
+        assert col.purchase_price == 27.50
+
+        # Ambiguous intra-subline duplicate flagged in KaizenInsightModel AND SystemConfigModel, legit 200x variant untouched
+        insights = db.query(KaizenInsightModel).filter_by(target_type="catalog_duplicate").all()
+        assert len(insights) == 1
+        assert "Mystery Warrior" in insights[0].description
+
+
+def test_repository_add_offer_deduplicates_uncommitted_and_slash_variant_urls():
+    from src.infrastructure.repositories.product import ProductRepository
+
+    SessionLocal = _make_fk_sqlite_session()
+    with SessionLocal() as db:
+        prod = ProductModel(name="Spikor (Sketchbook)", figure_id="11413", sub_category="Origins Exclusives", is_vintage=False)
+        db.add(prod)
+        db.flush()
+
+        repo = ProductRepository(db)
+        off1, _ = repo.add_offer(
+            prod,
+            {
+                "shop_name": "Tradeinn (Techinn)",
+                "price": 22.99,
+                "url": "https://www.tradeinn.com/techinn/es/spikor-sketchbook/142001/p/",
+                "is_available": True,
+                "source_type": "Retail",
+            },
+            commit=False,
+        )
+        # Second offer in same uncommitted batch with query string & price drop must update off1, NOT create a 2nd row!
+        off2, _ = repo.add_offer(
+            prod,
+            {
+                "shop_name": "Tradeinn (Techinn)",
+                "price": 13.99,
+                "url": "https://www.tradeinn.com/techinn/es/spikor-sketchbook/142001/p?utm_medium=affiliate",
+                "is_available": True,
+                "source_type": "Retail",
+            },
+            commit=False,
+        )
+        db.commit()
+
+        assert off1.id == off2.id
+        all_offs = db.query(OfferModel).filter_by(product_id=prod.id).all()
+        assert len(all_offs) == 1
+        assert all_offs[0].price == 13.99
+        assert all_offs[0].min_price == 13.99
+        assert all_offs[0].max_price == 22.99
+        hist = db.query(PriceHistoryModel).filter_by(offer_id=off1.id).all()
+        assert sorted(h.price for h in hist) == [13.99, 22.99]
+

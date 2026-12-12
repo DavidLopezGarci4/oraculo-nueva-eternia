@@ -78,41 +78,34 @@ def api_stage_vault(user_id: int = 2, filename: str = None):
 
 
 @router.post("/api/excel/sync", response_model=StatusMessageOutput)
-def api_sync_excel(user_id: int = 2):
+def api_sync_excel(user_id: int = 2, is_vintage: bool = False):
+    import re
     from src.application.services.excel_manager import ExcelManager
     from src.domain.models import UserModel
     from src.infrastructure.database_cloud import SessionCloud
-    import re
-    import shutil
 
     with SessionCloud() as db:
         user = db.query(UserModel).filter(UserModel.id == user_id).first()
         if not user:
             raise HTTPException(status_code=404, detail="Usuario no encontrado")
-        is_admin = user.role == 'admin'
-        username = user.username
+        username = user.username or f"user_{user_id}"
+        is_master_owner = username.strip().lower() == "david"
 
     project_root = Path(__file__).resolve().parents[4]
     motu_dir = (project_root / "data" / "MOTU").resolve()
+    motu_dir.mkdir(parents=True, exist_ok=True)
 
-    if is_admin:
-        excel_path = motu_dir / "lista_MOTU.xlsx"
+    if is_master_owner:
+        excel_path = motu_dir / ("lista_vintage.xlsx" if is_vintage else "lista_MOTU.xlsx")
     else:
-        safe_username = re.sub(r"[^A-Za-z0-9_-]", "_", username or "") or f"user_{user_id}"
-        excel_path = (motu_dir / f"lista_MOTU_{safe_username}.xlsx").resolve()
+        safe_username = re.sub(r"[^A-Za-z0-9_-]", "_", username)[:48] or f"user_{user_id}"
+        prefix = "lista_vintage" if is_vintage else "lista_MOTU"
+        excel_path = (motu_dir / f"{prefix}_{safe_username}.xlsx").resolve()
         if not excel_path.is_relative_to(motu_dir):
             raise HTTPException(status_code=400, detail="Nombre de usuario inválido")
-        # Copy template if it doesn't exist yet
-        if not excel_path.exists():
-            template_path = motu_dir / "lista_MOTU.xlsx"
-            if not template_path.exists():
-                raise HTTPException(status_code=500, detail="Plantilla de Excel lista_MOTU.xlsx no encontrada.")
-            # Ensure directories exist
-            excel_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(template_path, excel_path)
 
     manager = ExcelManager(str(excel_path))
-    success = manager.sync_acquisitions_from_db(user_id)
+    success = manager.sync_acquisitions_from_db(user_id, is_vintage=is_vintage, create_backup=False)
 
     if success:
         return {"status": "success", "message": f"Excel Bridge de {username} sincronizado con éxito."}

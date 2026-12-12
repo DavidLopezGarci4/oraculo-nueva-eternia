@@ -340,88 +340,25 @@ def edit_product(product_id: int, request: ProductEditRequest):
 
 @router.post("/api/products/merge", response_model=StatusMessageOutput, dependencies=[Depends(verify_api_key)])
 def merge_products(request: ProductMergeRequest):
-    from src.domain.models import ProductAliasModel, VintageProductModel, PriceAlertModel
+    from src.application.services.catalog_consolidation_service import merge_products_atomic
 
     with SessionCloud() as db:
-        source = db.query(ProductModel).filter(ProductModel.id == request.source_id).first()
-        target = db.query(ProductModel).filter(ProductModel.id == request.target_id).first()
-        if not source or not target:
+        try:
+            res = merge_products_atomic(
+                db,
+                source_id=request.source_id,
+                target_id=request.target_id,
+                commit=True,
+            )
+        except LookupError:
             raise HTTPException(status_code=404, detail="Producto(s) no encontrado")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
-        # 1. Transfer offers & align division alignment (is_vintage)
-        db.query(OfferModel).filter(OfferModel.product_id == source.id).update({
-            "product_id": target.id,
-            "is_vintage": target.is_vintage
-        })
-
-        # 2. Transfer collection items (preventing duplicates)
-        source_items = db.query(CollectionItemModel).filter(CollectionItemModel.product_id == source.id).all()
-        for item in source_items:
-            exists = db.query(CollectionItemModel).filter(
-                CollectionItemModel.product_id == target.id,
-                CollectionItemModel.owner_id == item.owner_id,
-            ).first()
-            if not exists:
-                item.product_id = target.id
-            else:
-                db.delete(item)
-
-        # 3. Transfer/deduplicate aliases
-        source_aliases = db.query(ProductAliasModel).filter(ProductAliasModel.product_id == source.id).all()
-        for alias in source_aliases:
-            exists = db.query(ProductAliasModel).filter(
-                ProductAliasModel.product_id == target.id,
-                ProductAliasModel.source_url == alias.source_url
-            ).first()
-            if not exists:
-                alias.product_id = target.id
-            else:
-                db.delete(alias)
-
-        # 4. Transfer/deduplicate price alerts
-        source_alerts = db.query(PriceAlertModel).filter(PriceAlertModel.product_id == source.id).all()
-        for alert in source_alerts:
-            exists = db.query(PriceAlertModel).filter(
-                PriceAlertModel.product_id == target.id,
-                PriceAlertModel.user_id == alert.user_id
-            ).first()
-            if not exists:
-                alert.product_id = target.id
-            else:
-                db.delete(alert)
-
-        # 5. Transfer/deduplicate vintage product entry
-        source_vintage = db.query(VintageProductModel).filter(VintageProductModel.product_id == source.id).first()
-        if source_vintage:
-            exists = db.query(VintageProductModel).filter(VintageProductModel.product_id == target.id).first()
-            if not exists:
-                source_vintage.product_id = target.id
-            else:
-                db.delete(source_vintage)
-
-        # 5b. Transfer/deduplicate product lore entry (product_lore es exclusivo de Origins)
-        source_lore = db.query(ProductLoreModel).filter(ProductLoreModel.product_id == source.id).first()
-        if source_lore:
-            exists = db.query(ProductLoreModel).filter(ProductLoreModel.product_id == target.id).first()
-            if target.is_vintage or exists:
-                db.delete(source_lore)
-            else:
-                source_lore.product_id = target.id
-        if target.is_vintage:
-            db.query(ProductLoreModel).filter(ProductLoreModel.product_id == target.id).delete()
-
-        # 6. Delete source product
-        source_name = source.name
-        source_pid, target_pid = source.id, target.id
-        db.delete(source)
-        db.commit()
-        # Replica unidireccional del Grimorio hacia SQLite local
-        LoreDualSync.delete_product_lore(db, source_pid)
-        if target.is_vintage:
-            LoreDualSync.delete_product_lore(db, target_pid)
-        else:
-            LoreDualSync.replicate_product_lore(db, [target_pid])
-        return {"status": "success", "message": f"Fusión divina: '{source_name}' ha sido absorbido por '{target.name}'"}
+        return {
+            "status": "success",
+            "message": f"Fusión divina: '{res['source_name']}' ha sido absorbido por '{res['target_name']}'",
+        }
 
 
 @router.get("/api/products/with-offers", response_model=List[int], dependencies=[Depends(verify_device)])

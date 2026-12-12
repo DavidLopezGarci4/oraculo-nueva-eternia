@@ -97,226 +97,320 @@ def cache_image_locally(src_path: str, product_id: int):
     except Exception as e:
         logger.warning(f"⚠️ Error caching image {src_path} for product {product_id}: {e}")
 
-def migrate_excel_to_db(excel_path: str, session):
+def migrate_excel_to_db(excel_path: str, session, *, seed_collection: bool | None = None):
     """
-    Core migration logic.
-    Reads all sheets, processes headers, and merges into the provided DB session.
+    Core migration logic (ActionFigure411 -> Supabase / Oracle DB):
+    - Triple Canonical AF411 ID resolution (checkbox `Figure ID` + AF411 image filename ID + `Detail Link` ID).
+    - Coalesces `UPC`, `ASIN` (cleaned of `.0`), and `avg_p2p_price_us` (never overwriting >0 with 0.0).
+    - Updates `name`, `sub_category`, and `variant_name` when ActionFigure411 renames or reclassifies items,
+      keeping cross-subline identical names valid while preventing intra-subline duplicates.
+    - Preserves Master Nexus 80% EU / 20% US weighted `avg_market_price`.
+    - Protects user `collection_items` against zombie resurrection (`seed_collection=False` whenever user
+      collections already exist, unless explicitly enabled for a clean Phase-0 bootstrap).
     """
+    from src.application.services.catalog_consolidation_service import (
+        CatalogDiscrepancyAuditor,
+        clean_barcode_string,
+        normalize_name_key,
+        normalize_sub_category,
+        resolve_canonical_af411_id,
+        sync_products_market_stats_bulk,
+    )
+
     logger.info(f"📂 Reading Excel: {excel_path}")
-    
+
     try:
-        # Load all sheets using a context manager to avoid file locks on Windows
         with pd.ExcelFile(excel_path) as xl:
             sheet_names = xl.sheet_names
-            
-            # Get default user for collection ownership
-            # Get default user for collection ownership (Phase 42 Fix: David First)
+
             target_user = session.query(UserModel).filter_by(username="David").first()
             if not target_user:
                 target_user = session.query(UserModel).filter_by(username="admin").first()
-            
+
             if not target_user:
-                # Fallback if no user exists (e.g. initial setup)
-                target_user = UserModel(username="David", email="dace81@gmail.com", hashed_password="pw", role="admin")
+                target_user = UserModel(
+                    username="David", email="dace81@gmail.com", hashed_password="pw", role="admin"
+                )
                 session.add(target_user)
                 session.commit()
+
+            if seed_collection is None:
+                existing_col_count = (
+                    session.query(CollectionItemModel)
+                    .filter_by(owner_id=target_user.id)
+                    .count()
+                )
+                effective_seed_collection = existing_col_count == 0
+            else:
+                effective_seed_collection = bool(seed_collection)
 
             total_imported = 0
             total_collected = 0
             stem_to_product_id: dict[str, int] = {}
+            seen_canonical_ids: set[str] = set()
 
+            # Bulk preload existing products, aliases & user collection IDs (eliminates 1,300+ N+1 pooler queries!)
+            existing_products_all = session.query(ProductModel).all()
+            products_by_fid: dict[str, ProductModel] = {}
+            provisional_by_sub_name: dict[tuple[str, str], ProductModel] = {}
+            for ep in existing_products_all:
+                if ep.figure_id:
+                    products_by_fid[str(ep.figure_id).strip()] = ep
+                if not ep.is_vintage and (not ep.figure_id or str(ep.figure_id).upper().startswith("ORIG-")):
+                    c_sub_ep = normalize_sub_category(ep.sub_category, is_vintage=False)
+                    provisional_by_sub_name[(c_sub_ep, normalize_name_key(ep.name))] = ep
+
+            existing_alias_urls: set[str] = {
+                r[0] for r in session.query(ProductAliasModel.source_url).all() if r[0]
+            }
+            existing_user_pids: set[int] = set()
+            if effective_seed_collection:
+                existing_user_pids = {
+                    r[0]
+                    for r in session.query(CollectionItemModel.product_id)
+                    .filter_by(owner_id=target_user.id)
+                    .all()
+                }
+            touched_products: dict[int, ProductModel] = {}
+
+            # Pre-determine canonical target sub_category across sheets if an older uncleaned Excel
+            # still contains the same Figure ID in two tabs (specific tab beats generic Action Figures)
+            canonical_sheet_for_fid: dict[str, str] = {}
+            sheet_dfs: list[tuple[str, str, pd.DataFrame]] = []
             for sheet in sheet_names:
-                logger.info(f"📄 Processing sheet: {sheet}")
-                
-                # Read sheet starting from row 1 (headers)
                 df = pd.read_excel(xl, sheet_name=sheet, header=1)
-                
-                # Clean columns (strip whitespace)
                 df.columns = [str(c).strip() for c in df.columns]
-                
-                # Derive a clean sub_category (Line) from sheet name
-                sub_category = sheet.replace('_Checklist', '').replace('_Checklis', '').replace('_', ' ').strip()
-                
-                # USER FEEDBACK: Standardize Beasts/Vehicles sub_category
-                if "Beasts_Vehicles_and_Pla" in sheet or "Beasts Vehicles" in sub_category:
-                    sub_category = "Beasts, Vehicles and Playsets"
-                
-                # Special cases for common sheet names
-                if "Origins Action" in sub_category: sub_category = "Origins"
-                elif "Deluxe" in sub_category: sub_category = "Origins Deluxe"
-                elif "Exclusives" in sub_category: sub_category = "Origins Exclusives"
-                elif "WWE Universe Rin" in sub_category or sub_category == "Masters of the WWE Universe Rin":
-                    sub_category = "Masters of the WWE Universe Ring"
-                elif "WWE Universe Act" in sub_category or sub_category == "Masters of the WWE Universe Act":
-                    sub_category = "Masters of the WWE Universe Action Figures"
-                
-                # Validate required columns
-                required = ['Name', 'Figure ID', 'Detail Link']
+                required = ["Name", "Figure ID", "Detail Link"]
                 if not all(col in df.columns for col in required):
                     logger.warning(f"⚠️ Missing required columns in sheet {sheet}. Skipping.")
                     continue
+                sub_cat = normalize_sub_category(sheet, is_vintage=False)
+                sheet_dfs.append((sheet, sub_cat, df))
+                for _, r_pre in df.iterrows():
+                    cid_pre, _ = resolve_canonical_af411_id(
+                        figure_id=r_pre.get("Figure ID"),
+                        image_url=r_pre.get("Image URL"),
+                        image_path=r_pre.get("Image Path"),
+                        detail_link=r_pre.get("Detail Link"),
+                    )
+                    if cid_pre:
+                        prev_sheet = canonical_sheet_for_fid.get(cid_pre)
+                        if prev_sheet is None or (
+                            normalize_sub_category(prev_sheet, is_vintage=False) == "Origins"
+                            and sub_cat != "Origins"
+                        ):
+                            canonical_sheet_for_fid[cid_pre] = sheet
+
+            processed_fids_primary: set[str] = set()
+
+            for sheet, sub_category, df in sheet_dfs:
+                logger.info(f"📄 Processing sheet: {sheet} -> sub_category='{sub_category}'")
 
                 for _, row in df.iterrows():
-                    # 0. CLEAN FIGURE ID (Convert float to int string)
-                    raw_id = row.get('Figure ID')
-                    if pd.isna(raw_id) or str(raw_id).strip().lower() == 'nan':
-                        continue # USER REQ: Remove/Skip NULL Figure IDs
-                    
-                    try:
-                        # Convert 12.0 to "12", or keep "MC-01" as "MC-01"
-                        if isinstance(raw_id, float) and raw_id.is_integer():
-                            figure_id = str(int(raw_id))
-                        else:
-                            figure_id = str(raw_id).strip()
-                    except Exception:
-                        figure_id = str(raw_id).strip()
+                    image_url_raw = row.get("Image URL")
+                    image_url = (
+                        str(image_url_raw).strip()
+                        if pd.notna(image_url_raw) and str(image_url_raw).strip().lower() not in ("", "nan", "none")
+                        else None
+                    )
+                    image_path = row.get("Image Path")
+                    detail_link = (
+                        str(row["Detail Link"]).strip()
+                        if pd.notna(row["Detail Link"]) and str(row["Detail Link"]).strip().lower() not in ("", "nan", "none")
+                        else None
+                    )
 
-                    name = str(row['Name']).strip()
-                    detail_link = str(row['Detail Link']).strip() if pd.notna(row['Detail Link']) else None
-                    
-                    if not name or name == "nan":
+                    figure_id, had_id_discrepancy = resolve_canonical_af411_id(
+                        figure_id=row.get("Figure ID"),
+                        image_url=image_url,
+                        image_path=image_path,
+                        detail_link=detail_link,
+                    )
+                    if not figure_id:
+                        continue
+                    if had_id_discrepancy:
+                        logger.warning(
+                            f"⚠️ Discrepancia de ID corregida por ID de imagen/ficha AF411 en '{row.get('Name')}': "
+                            f"checkbox='{row.get('Figure ID')}' -> canonical='{figure_id}'"
+                        )
+
+                    name = str(row["Name"]).strip() if pd.notna(row["Name"]) else ""
+                    if not name or name.lower() == "nan":
                         continue
 
-                    # 1. FIND OR CREATE PRODUCT
-                    product = None
-                    if figure_id:
-                        product = session.query(ProductModel).filter_by(figure_id=figure_id).first()
-                    
-                    if not product:
-                        # Fallback to Name + Series if Figure ID missing or not found
-                        product = session.query(ProductModel).filter_by(name=name, sub_category=sub_category, figure_id=None).first()
-                    
-                    if not product:
-                        # Create NEW (do not forge Supabase .webp URL before Storage upload is confirmed)
-                        image_url_raw = row.get('Image URL')
-                        image_url = str(image_url_raw).strip() if pd.notna(image_url_raw) else None
-                        image_path = row.get('Image Path')
+                    seen_canonical_ids.add(figure_id)
+                    is_primary_row_for_fid = (
+                        figure_id not in processed_fids_primary
+                        and canonical_sheet_for_fid.get(figure_id, sheet) == sheet
+                    )
 
+                    # 1. FIND OR PROMOTE PROVISIONAL OR CREATE PRODUCT (O(1) in-memory map)
+                    product = products_by_fid.get(figure_id)
+                    if not product:
+                        product = provisional_by_sub_name.get((sub_category, normalize_name_key(name)))
+
+                    clean_upc = clean_barcode_string(row.get("UPC"))
+                    clean_asin = clean_barcode_string(row.get("ASIN"))
+                    wave_raw = row.get("Wave")
+                    wave_str = (
+                        str(int(wave_raw))
+                        if isinstance(wave_raw, float) and not pd.isna(wave_raw) and wave_raw.is_integer()
+                        else (str(wave_raw).strip() if pd.notna(wave_raw) and str(wave_raw).strip().lower() != "nan" else "")
+                    )
+                    year_raw = row.get("Year")
+                    year_int = None
+                    if pd.notna(year_raw):
+                        y_str = clean_barcode_string(year_raw)
+                        if y_str and y_str.isdigit():
+                            year_int = int(y_str)
+
+                    currency_raw = row.get("Currency", "USD")
+                    currency = str(currency_raw).strip().upper() if pd.notna(currency_raw) and str(currency_raw).strip() else "USD"
+                    avg_raw = clean_price(row.get("Avg"))
+                    avg_us = normalize_us_price(avg_raw) if currency == "USD" else avg_raw
+
+                    p25_raw = clean_price(row.get("P25"))
+                    p25_norm = normalize_us_price(p25_raw) if currency == "USD" else p25_raw
+                    retail_val = clean_price(row.get("Retail")) or clean_price(row.get("US MSRP"))
+
+                    if not product:
                         resolved_path = resolve_local_image_path(image_path, image_url)
 
-                        # Phase 10 (Master Nexus): Segregated Benchmarks
-                        currency = row.get('Currency', 'USD')
-                        avg_raw = clean_price(row.get('Avg'))
-                        
-                        if currency == 'USD':
-                             avg_us = normalize_us_price(avg_raw)
-                        else:
-                             avg_us = avg_raw # Already in EUR
-                              
                         product = ProductModel(
                             name=name,
                             figure_id=figure_id,
                             image_url=image_url,
                             category="Masters of the Universe",
                             sub_category=sub_category,
-                            variant_name=str(row.get('Wave', '')), # Using Wave as variant context
-                            retail_price=clean_price(row.get('Retail')),
-                            avg_market_price=avg_us, 
-                            p25_price=clean_price(row.get('P25')),
-                            # Phase 10 (Master Nexus): Segregated Benchmarks
+                            variant_name=wave_str,
+                            retail_price=retail_val,
+                            avg_market_price=avg_us,
+                            p25_price=p25_norm,
+                            p25_p2p_price=p25_norm,
                             avg_p2p_price_us=avg_us,
-                            release_year=int(row.get('Year')) if pd.notna(row.get('Year')) and str(row.get('Year')).isdigit() else None,
-                            
-                            # Phase 50 Intelligence
-                            popularity_score=int(row.get('Popularity', 0)) if pd.notna(row.get('Popularity')) else 0,
-                            market_momentum=float(row.get('Momentum', 1.0)) if pd.notna(row.get('Momentum')) else 1.0,
-                            asin=str(row.get('ASIN', '')).strip() if pd.notna(row.get('ASIN')) else None,
-                            upc=str(row.get('UPC', '')).strip() if pd.notna(row.get('UPC')) else None
+                            release_year=year_int,
+                            popularity_score=int(float(row.get("Popularity", 0))) if pd.notna(row.get("Popularity")) and str(row.get("Popularity")).strip() != "" else 0,
+                            market_momentum=float(row.get("Momentum", 1.0)) if pd.notna(row.get("Momentum")) and str(row.get("Momentum")).strip() != "" else 1.0,
+                            asin=clean_asin,
+                            upc=clean_upc,
+                            is_vintage=False,
                         )
                         session.add(product)
-                        session.flush() # Get ID
+                        session.flush()
+                        products_by_fid[figure_id] = product
+                        touched_products[product.id] = product
                         total_imported += 1
+                        processed_fids_primary.add(figure_id)
 
                         if resolved_path:
                             stem_to_product_id[Path(resolved_path).stem] = product.id
                             cache_image_locally(resolved_path, product.id)
                     else:
-                        # UPDATE existing if needed
-                        if figure_id and not product.figure_id:
+                        if figure_id and (not product.figure_id or str(product.figure_id).upper().startswith("ORIG-")):
+                            old_fid_key = str(product.figure_id or "").strip()
+                            if old_fid_key:
+                                products_by_fid.pop(old_fid_key, None)
                             product.figure_id = figure_id
+                            products_by_fid[figure_id] = product
 
-                        # Preserve existing valid image_url (.jpg or external) until Step 3 confirms upload
-                        image_url_raw = row.get('Image URL')
-                        image_path = row.get('Image Path')
-                        if not product.image_url and pd.notna(image_url_raw):
-                            product.image_url = str(image_url_raw).strip()
+                        if is_primary_row_for_fid:
+                            product.name = name
+                            product.sub_category = sub_category
+                            if wave_str:
+                                product.variant_name = wave_str
+                            processed_fids_primary.add(figure_id)
+                        elif not product.variant_name and wave_str:
+                            product.variant_name = wave_str
 
-                        resolved_path = resolve_local_image_path(image_path, image_url_raw if pd.notna(image_url_raw) else None)
+                        if not product.image_url and image_url:
+                            product.image_url = image_url
+
+                        resolved_path = resolve_local_image_path(image_path, image_url)
                         if resolved_path:
                             stem_to_product_id[Path(resolved_path).stem] = product.id
                             cache_image_locally(resolved_path, product.id)
-                        
-                        # Phase 18: Update intelligence fields even if product exists
-                        product.retail_price = clean_price(row.get('Retail'))
-                        product.avg_market_price = clean_price(row.get('Avg'))
-                        # Phase 18 & 10 Updates
-                        currency = row.get('Currency', 'USD')
-                        avg_raw = clean_price(row.get('Avg'))
-                        if currency == 'USD':
-                            avg_us = normalize_us_price(avg_raw)
-                        else:
-                            avg_us = avg_raw
-                            
-                        product.avg_p2p_price_us = avg_us
-                        
-                        p25_raw = clean_price(row.get('P25'))
-                        if currency == 'USD':
-                            product.p25_p2p_price = normalize_us_price(p25_raw)
-                        else:
-                            product.p25_p2p_price = p25_raw
-                        
-                        if pd.notna(row.get('Year')) and str(row.get('Year')).isdigit():
-                            product.release_year = int(row.get('Year'))
 
-                        # Legacy sync
-                        product.avg_market_price = product.avg_p2p_price_us
-                        product.p25_price = product.p25_p2p_price
+                        # Coalesce pricing & metadata: NEVER overwrite valid >0 values with 0.0 from phantom rows
+                        if retail_val > 0 and (is_primary_row_for_fid or not product.retail_price):
+                            product.retail_price = retail_val
+                        if avg_us > 0 and (is_primary_row_for_fid or not product.avg_p2p_price_us):
+                            product.avg_p2p_price_us = avg_us
+                        if p25_norm > 0 and (is_primary_row_for_fid or not product.p25_p2p_price):
+                            product.p25_p2p_price = p25_norm
+                            product.p25_price = p25_norm
+                        if year_int and (is_primary_row_for_fid or not product.release_year):
+                            product.release_year = year_int
 
-                        if pd.notna(row.get('Popularity')):
-                            product.popularity_score = int(row.get('Popularity'))
-                        if pd.notna(row.get('Momentum')):
-                            product.market_momentum = float(row.get('Momentum'))
-                        if pd.notna(row.get('ASIN')):
-                            product.asin = str(row.get('ASIN')).strip()
-                        if pd.notna(row.get('UPC')):
-                            product.upc = str(row.get('UPC')).strip()
+                        if pd.notna(row.get("Popularity")) and str(row.get("Popularity")).strip() != "":
+                            pop_val = int(float(row.get("Popularity")))
+                            if pop_val > 0 and (is_primary_row_for_fid or not product.popularity_score):
+                                product.popularity_score = pop_val
+                        if pd.notna(row.get("Momentum")) and str(row.get("Momentum")).strip() != "":
+                            mom_val = float(row.get("Momentum"))
+                            if mom_val > 0 and (
+                                (is_primary_row_for_fid and mom_val != 1.0) or not product.market_momentum
+                            ):
+                                product.market_momentum = mom_val
 
-                    # 2. ALIAS LAYER
-                    if detail_link:
-                        alias = session.query(ProductAliasModel).filter_by(source_url=detail_link).first()
-                        if not alias:
-                            alias = ProductAliasModel(
+                        # Coalesce clean ASIN & UPC strings (never store '.0')
+                        existing_clean_upc = clean_barcode_string(product.upc)
+                        if clean_upc and (is_primary_row_for_fid or not existing_clean_upc):
+                            product.upc = clean_upc
+                        elif existing_clean_upc != product.upc:
+                            product.upc = existing_clean_upc
+
+                        existing_clean_asin = clean_barcode_string(product.asin)
+                        if clean_asin and (is_primary_row_for_fid or not existing_clean_asin):
+                            product.asin = clean_asin
+                        elif existing_clean_asin != product.asin:
+                            product.asin = existing_clean_asin
+
+                        touched_products[product.id] = product
+
+                    # 2. ALIAS LAYER (O(1) set lookup)
+                    if detail_link and detail_link not in existing_alias_urls:
+                        session.add(
+                            ProductAliasModel(
                                 product_id=product.id,
                                 source_url=detail_link,
-                                confirmed=True
+                                confirmed=True,
                             )
-                            session.add(alias)
+                        )
+                        existing_alias_urls.add(detail_link)
 
-                    # 3. COLLECTION (ADQUIRIDO)
-                    adquirido = str(row.get('Adquirido', 'No')).strip().upper()
-                    # Robust check: 'S' starts with S (can have non-ascii junk)
-                    is_acquired = adquirido.startswith('S') or adquirido in ['YES', 'TRUE', '1', '1.0']
-                    if is_acquired:
-                        # Check if already in collection
-                        exists = session.query(CollectionItemModel).filter_by(
-                            product_id=product.id, 
-                            owner_id=target_user.id
-                        ).first()
-                        
-                        if not exists:
-                            item = CollectionItemModel(
-                                product_id=product.id,
-                                owner_id=target_user.id,
-                                acquired=True,
-                                condition="MOC" if target_user.username == "David" else "New",
-                                notes=f"Imported from Phase 0 Excel ({sheet})"
+                    # 3. COLLECTION SEEDING (ONLY on empty bootstrap or explicit `--seed-collection`, NEVER resurrecting deleted Fortress items)
+                    if effective_seed_collection:
+                        adquirido = str(row.get("Adquirido", "No")).strip().upper()
+                        is_acquired = adquirido.startswith("S") or adquirido in ["YES", "TRUE", "1", "1.0"]
+                        if is_acquired and product.id not in existing_user_pids:
+                            session.add(
+                                CollectionItemModel(
+                                    product_id=product.id,
+                                    owner_id=target_user.id,
+                                    acquired=True,
+                                    condition="MOC" if target_user.username == "David" else "New",
+                                    notes=f"Imported from Phase 0 Excel ({sheet})",
+                                )
                             )
-                            session.add(item)
+                            existing_user_pids.add(product.id)
                             total_collected += 1
 
-                session.commit()
-            
-            logger.info(f"✅ Migration Summary: {total_imported} products imported, {total_collected} collected items added.")
+            # Bulk recompute Master Nexus market statistics (preserves 80% EU / 20% US convergence in 1 SQL query!)
+            sync_products_market_stats_bulk(session, touched_products.values())
+            session.commit()
+
+            # 4. Post-ingestion discrepancy audit & provisional promotion within sub-lines
+            CatalogDiscrepancyAuditor.audit_and_reconcile(
+                session,
+                is_vintage=False,
+                active_af411_ids=seen_canonical_ids if len(seen_canonical_ids) >= 50 else None,
+                commit=True,
+            )
+
+            logger.info(
+                f"✅ Migration Summary: {total_imported} products imported, {total_collected} collected items seeded "
+                f"(seed_collection={effective_seed_collection})."
+            )
             return stem_to_product_id
 
     except Exception as e:

@@ -102,120 +102,184 @@ def cache_image_locally(src_path: str, product_id: int):
     except Exception as e:
         logger.warning(f"⚠️ Error caching image {src_path} for product {product_id}: {e}")
 
-def migrate_excel_to_db(excel_path: str, session):
+def migrate_excel_to_db(excel_path: str, session, *, seed_collection: bool | None = None):
     """
-    Core migration logic for Vintage figures.
-    Reads all sheets, processes headers, and merges into the provided DB session.
-    Forces is_vintage = True.
+    Core migration logic for Vintage figures (ActionFigure411 -> Supabase / Oracle DB):
+    - Triple Canonical AF411 ID resolution + clean barcode strings (no `.0`).
+    - Coalesces `avg_p2p_price_us` and recomputes Master Nexus market stats without clobbering EU prices.
+    - Protects user `collection_items` against zombie resurrection.
     """
+    from sqlalchemy import func
+    from src.application.services.catalog_consolidation_service import (
+        CatalogDiscrepancyAuditor,
+        clean_barcode_string,
+        normalize_name_key,
+        normalize_sub_category,
+        resolve_canonical_af411_id,
+        sync_product_market_stats_in_session,
+    )
+
     logger.info(f"📂 Reading Vintage Excel: {excel_path}")
-    
+
     try:
         with pd.ExcelFile(excel_path) as xl:
             sheet_names = xl.sheet_names
-            
-            # Get default user for collection ownership (David First)
+
             target_user = session.query(UserModel).filter_by(username="David").first()
             if not target_user:
                 target_user = session.query(UserModel).filter_by(username="admin").first()
-            
+
             if not target_user:
-                target_user = UserModel(username="David", email="dace81@gmail.com", hashed_password="pw", role="admin")
+                target_user = UserModel(
+                    username="David", email="dace81@gmail.com", hashed_password="pw", role="admin"
+                )
                 session.add(target_user)
                 session.commit()
+
+            if seed_collection is None:
+                existing_col_count = (
+                    session.query(CollectionItemModel)
+                    .join(ProductModel, CollectionItemModel.product_id == ProductModel.id)
+                    .filter(
+                        CollectionItemModel.owner_id == target_user.id,
+                        ProductModel.is_vintage == True,
+                    )
+                    .count()
+                )
+                effective_seed_collection = existing_col_count == 0
+            else:
+                effective_seed_collection = bool(seed_collection)
 
             total_imported = 0
             total_collected = 0
             stem_to_product_id: dict[str, int] = {}
+            seen_canonical_ids: set[str] = set()
+            processed_fids_primary: set[str] = set()
 
             for sheet in sheet_names:
                 logger.info(f"📄 Processing Vintage sheet: {sheet}")
-                
+
                 df = pd.read_excel(xl, sheet_name=sheet, header=1)
                 df.columns = [str(c).strip() for c in df.columns]
-                
-                # Derive a clean sub_category (Line) from sheet name
-                raw_sub = sheet.replace('_Checklist', '').replace('_Checklis', '').replace('_', ' ').strip()
-                # e.g., "1982" -> "Vintage 1982"
-                if not raw_sub.startswith("Vintage"):
-                    sub_category = f"Vintage {raw_sub}"
-                else:
-                    sub_category = raw_sub
-                
-                required = ['Name', 'Figure ID', 'Detail Link']
+
+                sub_category = normalize_sub_category(sheet, is_vintage=True)
+
+                required = ["Name", "Figure ID", "Detail Link"]
                 if not all(col in df.columns for col in required):
                     logger.warning(f"⚠️ Missing required columns in sheet {sheet}. Skipping.")
                     continue
 
                 for _, row in df.iterrows():
-                    raw_id = row.get('Figure ID')
-                    if pd.isna(raw_id) or str(raw_id).strip().lower() == 'nan':
-                        continue
-                    
-                    try:
-                        if isinstance(raw_id, float) and raw_id.is_integer():
-                            figure_id = str(int(raw_id))
-                        else:
-                            figure_id = str(raw_id).strip()
-                    except Exception:
-                        figure_id = str(raw_id).strip()
+                    image_url_raw = row.get("Image URL")
+                    image_url = (
+                        str(image_url_raw).strip()
+                        if pd.notna(image_url_raw) and str(image_url_raw).strip().lower() not in ("", "nan", "none")
+                        else None
+                    )
+                    image_path = row.get("Image Path")
+                    detail_link = (
+                        str(row["Detail Link"]).strip()
+                        if pd.notna(row["Detail Link"]) and str(row["Detail Link"]).strip().lower() not in ("", "nan", "none")
+                        else None
+                    )
 
-                    name = str(row['Name']).strip()
-                    detail_link = str(row['Detail Link']).strip() if pd.notna(row['Detail Link']) else None
-                    
-                    if not name or name == "nan":
+                    figure_id, _ = resolve_canonical_af411_id(
+                        figure_id=row.get("Figure ID"),
+                        image_url=image_url,
+                        image_path=image_path,
+                        detail_link=detail_link,
+                    )
+                    if not figure_id:
                         continue
 
-                    # Find product (specifically a Vintage product)
+                    name = str(row["Name"]).strip() if pd.notna(row["Name"]) else ""
+                    if not name or name.lower() == "nan":
+                        continue
+
+                    seen_canonical_ids.add(figure_id)
+                    is_primary_row = figure_id not in processed_fids_primary
+
                     product = session.query(ProductModel).filter_by(figure_id=figure_id, is_vintage=True).first()
                     if not product:
-                        product = session.query(ProductModel).filter_by(name=name, sub_category=sub_category, is_vintage=True).first()
-
-                    # Keep external or existing valid URL until Step 3 confirms Supabase Storage upload
-                    image_url_raw = row.get('Image URL')
-                    image_url = str(image_url_raw).strip() if pd.notna(image_url_raw) else None
-                    image_path = row.get('Image Path')
+                        norm_nm = normalize_name_key(name)
+                        candidates = (
+                            session.query(ProductModel)
+                            .filter(
+                                ProductModel.is_vintage == True,
+                                ProductModel.sub_category == sub_category,
+                                func.lower(ProductModel.name) == norm_nm,
+                            )
+                            .all()
+                        )
+                        product = next(
+                            (
+                                c
+                                for c in candidates
+                                if not c.figure_id or str(c.figure_id).upper().startswith("VINT-")
+                            ),
+                            None,
+                        )
 
                     resolved_path = resolve_local_image_path(image_path, image_url)
 
-                    currency = row.get('Currency', 'USD')
-                    avg_raw = clean_price(row.get('Avg'))
-                    
-                    if currency == 'USD':
-                         avg_us = normalize_us_price(avg_raw)
-                    else:
-                         avg_us = avg_raw
+                    currency_raw = row.get("Currency", "USD")
+                    currency = str(currency_raw).strip().upper() if pd.notna(currency_raw) and str(currency_raw).strip() else "USD"
+                    avg_raw = clean_price(row.get("Avg"))
+                    avg_us = normalize_us_price(avg_raw) if currency == "USD" else avg_raw
+                    p25_raw = clean_price(row.get("P25"))
+                    p25_norm = normalize_us_price(p25_raw) if currency == "USD" else p25_raw
+                    retail_val = clean_price(row.get("Retail")) or clean_price(row.get("US MSRP"))
+                    clean_upc = clean_barcode_string(row.get("UPC"))
+                    clean_asin = clean_barcode_string(row.get("ASIN"))
+                    wave_raw = row.get("Wave")
+                    wave_str = (
+                        str(int(wave_raw))
+                        if isinstance(wave_raw, float) and not pd.isna(wave_raw) and wave_raw.is_integer()
+                        else (str(wave_raw).strip() if pd.notna(wave_raw) and str(wave_raw).strip().lower() != "nan" else "")
+                    )
+                    year_raw = row.get("Year")
+                    year_int = None
+                    if pd.notna(year_raw):
+                        y_str = clean_barcode_string(year_raw)
+                        if y_str and y_str.isdigit():
+                            year_int = int(y_str)
 
                     if not product:
-                        # Create NEW Vintage Product
                         product = ProductModel(
                             name=name,
                             figure_id=figure_id,
                             image_url=image_url,
                             category="Masters of the Universe",
                             sub_category=sub_category,
-                            variant_name=str(row.get('Wave', '')),
-                            retail_price=clean_price(row.get('Retail')),
+                            variant_name=wave_str,
+                            retail_price=retail_val,
                             avg_market_price=avg_us,
-                            p25_price=clean_price(row.get('P25')),
+                            p25_price=p25_norm,
+                            p25_p2p_price=p25_norm,
                             avg_p2p_price_us=avg_us,
-                            release_year=int(row.get('Year')) if pd.notna(row.get('Year')) and str(row.get('Year')).isdigit() else None,
-                            popularity_score=int(row.get('Popularity', 0)) if pd.notna(row.get('Popularity')) else 0,
-                            market_momentum=float(row.get('Momentum', 1.0)) if pd.notna(row.get('Momentum')) else 1.0,
-                            asin=str(row.get('ASIN', '')).strip() if pd.notna(row.get('ASIN')) else None,
-                            upc=str(row.get('UPC', '')).strip() if pd.notna(row.get('UPC')) else None,
-                            is_vintage=True # global mark for parallel line
+                            release_year=year_int,
+                            popularity_score=int(float(row.get("Popularity", 0))) if pd.notna(row.get("Popularity")) and str(row.get("Popularity")).strip() != "" else 0,
+                            market_momentum=float(row.get("Momentum", 1.0)) if pd.notna(row.get("Momentum")) and str(row.get("Momentum")).strip() != "" else 1.0,
+                            asin=clean_asin,
+                            upc=clean_upc,
+                            is_vintage=True,
                         )
                         session.add(product)
                         session.flush()
                         total_imported += 1
+                        processed_fids_primary.add(figure_id)
                         if resolved_path:
                             stem_to_product_id[Path(resolved_path).stem] = product.id
                             cache_image_locally(resolved_path, product.id)
                     else:
-                        # Update Existing Vintage Product (preserve existing image_url if present)
-                        if figure_id and not product.figure_id:
+                        if figure_id and (not product.figure_id or str(product.figure_id).upper().startswith("VINT-")):
                             product.figure_id = figure_id
+                        if is_primary_row:
+                            product.name = name
+                            product.sub_category = sub_category
+                            if wave_str:
+                                product.variant_name = wave_str
+                            processed_fids_primary.add(figure_id)
 
                         if not product.image_url and image_url:
                             product.image_url = image_url
@@ -223,68 +287,88 @@ def migrate_excel_to_db(excel_path: str, session):
                         if resolved_path:
                             stem_to_product_id[Path(resolved_path).stem] = product.id
                             cache_image_locally(resolved_path, product.id)
-                        
-                        product.retail_price = clean_price(row.get('Retail'))
-                        product.avg_p2p_price_us = avg_us
-                        
-                        p25_raw = clean_price(row.get('P25'))
-                        if currency == 'USD':
-                            product.p25_p2p_price = normalize_us_price(p25_raw)
-                        else:
-                            product.p25_p2p_price = p25_raw
-                        
-                        if pd.notna(row.get('Year')) and str(row.get('Year')).isdigit():
-                            product.release_year = int(row.get('Year'))
 
-                        product.avg_market_price = product.avg_p2p_price_us
-                        product.p25_price = product.p25_p2p_price
+                        if retail_val > 0 and (is_primary_row or not product.retail_price):
+                            product.retail_price = retail_val
+                        if avg_us > 0 and (is_primary_row or not product.avg_p2p_price_us):
+                            product.avg_p2p_price_us = avg_us
+                        if p25_norm > 0 and (is_primary_row or not product.p25_p2p_price):
+                            product.p25_p2p_price = p25_norm
+                            product.p25_price = p25_norm
+                        if year_int and (is_primary_row or not product.release_year):
+                            product.release_year = year_int
 
-                        if pd.notna(row.get('Popularity')):
-                            product.popularity_score = int(row.get('Popularity'))
-                        if pd.notna(row.get('Momentum')):
-                            product.market_momentum = float(row.get('Momentum'))
-                        if pd.notna(row.get('ASIN')):
-                            product.asin = str(row.get('ASIN')).strip()
-                        if pd.notna(row.get('UPC')):
-                            product.upc = str(row.get('UPC')).strip()
-                            
-                        # Make sure it's strictly marked as vintage
+                        if pd.notna(row.get("Popularity")) and str(row.get("Popularity")).strip() != "":
+                            pop_val = int(float(row.get("Popularity")))
+                            if pop_val > 0 and (is_primary_row or not product.popularity_score):
+                                product.popularity_score = pop_val
+                        if pd.notna(row.get("Momentum")) and str(row.get("Momentum")).strip() != "":
+                            mom_val = float(row.get("Momentum"))
+                            if mom_val > 0 and ((is_primary_row and mom_val != 1.0) or not product.market_momentum):
+                                product.market_momentum = mom_val
+
+                        existing_clean_upc = clean_barcode_string(product.upc)
+                        if clean_upc and (is_primary_row or not existing_clean_upc):
+                            product.upc = clean_upc
+                        elif existing_clean_upc != product.upc:
+                            product.upc = existing_clean_upc
+
+                        existing_clean_asin = clean_barcode_string(product.asin)
+                        if clean_asin and (is_primary_row or not existing_clean_asin):
+                            product.asin = clean_asin
+                        elif existing_clean_asin != product.asin:
+                            product.asin = existing_clean_asin
+
                         product.is_vintage = True
+                        sync_product_market_stats_in_session(session, product)
 
                     # 2. ALIAS LAYER
                     if detail_link:
                         alias = session.query(ProductAliasModel).filter_by(source_url=detail_link).first()
                         if not alias:
-                            alias = ProductAliasModel(
-                                product_id=product.id,
-                                source_url=detail_link,
-                                confirmed=True
+                            session.add(
+                                ProductAliasModel(
+                                    product_id=product.id,
+                                    source_url=detail_link,
+                                    confirmed=True,
+                                )
                             )
-                            session.add(alias)
 
-                    # 3. COLLECTION SYNC (ADQUIRIDO)
-                    adquirido = str(row.get('Adquirido', 'No')).strip().upper()
-                    is_acquired = adquirido.startswith('S') or adquirido in ['YES', 'TRUE', '1', '1.0']
-                    if is_acquired:
-                        exists = session.query(CollectionItemModel).filter_by(
-                            product_id=product.id, 
-                            owner_id=target_user.id
-                        ).first()
-                        
-                        if not exists:
-                            item = CollectionItemModel(
-                                product_id=product.id,
-                                owner_id=target_user.id,
-                                acquired=True,
-                                condition="MOC" if target_user.username == "David" else "New",
-                                notes=f"Imported from Vintage Checklist ({sheet})"
+                    # 3. COLLECTION SEEDING (ONLY when enabled / empty bootstrap)
+                    if effective_seed_collection:
+                        adquirido = str(row.get("Adquirido", "No")).strip().upper()
+                        is_acquired = adquirido.startswith("S") or adquirido in ["YES", "TRUE", "1", "1.0"]
+                        if is_acquired:
+                            exists = (
+                                session.query(CollectionItemModel)
+                                .filter_by(product_id=product.id, owner_id=target_user.id)
+                                .first()
                             )
-                            session.add(item)
-                            total_collected += 1
+                            if not exists:
+                                session.add(
+                                    CollectionItemModel(
+                                        product_id=product.id,
+                                        owner_id=target_user.id,
+                                        acquired=True,
+                                        condition="MOC" if target_user.username == "David" else "New",
+                                        notes=f"Imported from Vintage Checklist ({sheet})",
+                                    )
+                                )
+                                total_collected += 1
 
                 session.commit()
-            
-            logger.info(f"✅ Vintage Migration Summary: {total_imported} vintage products imported, {total_collected} collected items added.")
+
+            CatalogDiscrepancyAuditor.audit_and_reconcile(
+                session,
+                is_vintage=True,
+                active_af411_ids=seen_canonical_ids if len(seen_canonical_ids) >= 50 else None,
+                commit=True,
+            )
+
+            logger.info(
+                f"✅ Vintage Migration Summary: {total_imported} vintage products imported, "
+                f"{total_collected} collected items seeded (seed_collection={effective_seed_collection})."
+            )
             return stem_to_product_id
 
     except Exception as e:

@@ -43,8 +43,22 @@ SITE_BASE = "https://www.actionfigure411.com/"
 DESIRED_ORDER = [
     "Adquirido", "Name", "Wave", "Year", "Retail",
     "Popularity", "Momentum", "ASIN", "UPC", "US MSRP",
-    "Imagen", "Image Path", "Image URL", "Detail Link"
+    "Imagen", "Image Path", "Image URL", "Detail Link",
+    "Avg", "Currency", "Figure ID",
 ]
+
+from src.application.services.catalog_consolidation_service import (
+    clean_barcode_string,
+    clean_figure_id_str,
+    normalize_name_key,
+    resolve_canonical_af411_id,
+)
+from src.infrastructure.collectors.personal_collection import (
+    _coalesce_duplicate_row_dict,
+    _is_non_empty,
+    _normalize_portable_image_path,
+    _safe_float,
+)
 
 REQUEST_TIMEOUT = 60.0     # segundos por petición (Aumentado para GitHub Actions)
 POLITE_SLEEP = 1.0         # pausa entre peticiones (cortesía)
@@ -373,20 +387,27 @@ def process_table(
         if input_box and input_box.has_attr("figureid"):
             figure_id = input_box["figureid"]
 
-        name_val = cells[0] if len(cells) > 0 else ""
-        year_val = ""
-        if len(cells) > 2:
-            year_val = cells[2]
-        
-        current_key = f"{name_val}|{year_val}"
-        is_existing = current_key in existing_keys
-
-        row_data = ["No"] + cells
-
         is_checkbox_col = tds[0].find("input", {"type": "checkbox"}) is not None
         name_cell = tds[1] if is_checkbox_col and len(tds) > 1 else tds[0]
-        
+
         detail_link = extract_detail_link(name_cell)
+        detail_url_abs = urljoin(CHECKLIST_URL, detail_link) if detail_link else ""
+
+        canonical_fid, _ = resolve_canonical_af411_id(
+            figure_id=figure_id,
+            detail_link=detail_url_abs or detail_link,
+        )
+        figure_id = canonical_fid or clean_figure_id_str(figure_id) or ""
+
+        name_val = cells[0] if len(cells) > 0 else ""
+        year_val = cells[2] if len(cells) > 2 else ""
+
+        is_existing = (
+            (f"ID:{figure_id}" in existing_keys)
+            or (not figure_id and f"{name_val}|{year_val}" in existing_keys)
+        )
+
+        row_data = ["No"] + cells
 
         image_url = None
         image_path_str = None
@@ -410,23 +431,31 @@ def process_table(
                 img_url = extract_image_url(html_text, SITE_BASE)
                 if img_url:
                     image_url = img_url
+                    rescued_fid, _ = resolve_canonical_af411_id(
+                        figure_id=figure_id,
+                        image_url=image_url,
+                        detail_link=detail_url,
+                    )
+                    if rescued_fid:
+                        figure_id = rescued_fid
                     image_name = Path(urllib.parse.urlparse(img_url).path).name
                     image_path = images_dir / image_name
                     if download_image(session, img_url, image_path):
-                        image_path_str = str(image_path)
-                
+                        image_path_str = _normalize_portable_image_path(str(image_path), "vintage_images")
+
                 intel = extract_deep_intelligence(html_text)
                 popularity = intel["collectors"]
                 momentum = intel["momentum"]
-                asin = intel["asin"]
-                upc = intel["upc"]
+                asin = clean_barcode_string(intel["asin"]) or ""
+                upc = clean_barcode_string(intel["upc"]) or ""
                 avg_market = intel["avg"]
                 us_msrp = intel["msrp"]
                 currency = intel["currency"]
-                
+
                 polite_pause()
 
-        row_data += [popularity, momentum, asin, upc, avg_market, us_msrp, currency, detail_link, image_url, image_path_str, "", figure_id]
+        full_detail_link = urljoin(CHECKLIST_URL, detail_link) if detail_link else ""
+        row_data += [popularity, momentum, asin, upc, avg_market, us_msrp, currency, full_detail_link, image_url, image_path_str, "", figure_id]
         rows.append(row_data)
 
     def _dedupe_cols(cols):
@@ -540,78 +569,8 @@ def combine_sections(
     sections_new: List[Tuple[str, pd.DataFrame]],
     sections_old: List[Tuple[str, pd.DataFrame]]
 ) -> List[Tuple[str, pd.DataFrame]]:
-    old_map = {t: df for t, df in sections_old}
-    result: List[Tuple[str, pd.DataFrame]] = []
-
-    def _dedupe_index(dfk: pd.DataFrame) -> pd.DataFrame:
-        if not dfk.index.has_duplicates:
-            return dfk
-        counts = {}
-        new_index = []
-        for k in dfk.index:
-            n = counts.get(k, 0)
-            new_index.append(k if n == 0 else f"{k}#{n}")
-            counts[k] = n + 1
-        dfk = dfk.copy()
-        dfk.index = new_index
-        return dfk
-
-    for title, df_new in sections_new:
-        df_old = old_map.get(title, pd.DataFrame())
-
-        new_cols = df_new.columns.tolist()
-        old_cols = df_old.columns.tolist()
-        
-        all_unique_cols = list(dict.fromkeys(new_cols + old_cols))
-        
-        final_cols = [c for c in DESIRED_ORDER if c in all_unique_cols]
-        final_cols += [c for c in all_unique_cols if c not in final_cols]
-
-        def _safe_align(df, target_cols):
-            if df.empty:
-                return pd.DataFrame(columns=target_cols)
-            for c in target_cols:
-                if c not in df.columns:
-                    df[c] = ""
-            return df[target_cols]
-
-        df_new = _safe_align(df_new.copy(), final_cols)
-        df_old = _safe_align(df_old.copy(), final_cols)
-
-        df_new_k = make_key(df_new).set_index("__key__", drop=False)
-        df_old_k = make_key(df_old).set_index("__key__", drop=False)
-
-        df_new_k = _dedupe_index(df_new_k)
-        df_old_k = _dedupe_index(df_old_k)
-
-        final_rows = []
-
-        for k in df_new_k.index:
-            if k in df_old_k.index:
-                old_row = df_old_k.loc[k].copy()
-                if "Figure ID" in df_new_k.columns:
-                     new_id = df_new_k.loc[k].get("Figure ID", "")
-                     if new_id:
-                          old_row["Figure ID"] = new_id
-                final_rows.append(old_row)
-            else:
-                new_row = df_new_k.loc[k].copy()
-                new_row["Adquirido"] = "No"
-                final_rows.append(new_row)
-
-        for k in df_old_k.index:
-            if k not in df_new_k.index:
-                final_rows.append(df_old_k.loc[k].copy())
-
-        df_final = pd.DataFrame(final_rows, columns=final_cols)
-
-        existing_in_desired = [c for c in DESIRED_ORDER if c in df_final.columns]
-        remaining_cols = [c for c in df_final.columns if c not in existing_in_desired]
-        df_final = df_final.reindex(columns=existing_in_desired + remaining_cols)
-
-        result.append((title, df_final))
-
-    return result
+    from src.infrastructure.collectors.personal_collection import combine_sections as _combine_canonical
+    return _combine_canonical(sections_new, sections_old)
 
 # =========================
 # Excel: escritura
@@ -663,17 +622,27 @@ def write_excel_with_links(
                     "type": "cell", "criteria": "==", "value": '"No"', "format": fmt_red
                 })
 
-            if "Imagen" in df.columns and "Image Path" in df.columns:
-                imagen_col = df.columns.get_loc("Imagen")
-                path_col = df.columns.get_loc("Image Path")
+            if "UPC" in df.columns:
+                upc_col = df.columns.get_loc("UPC")
                 data_start = 2
                 for i in range(df_rows):
-                    img_path = df.iat[i, path_col]
-                    if img_path:
+                    clean_u = clean_barcode_string(df.iat[i, upc_col]) or ""
+                    ws.write_string(data_start + i, upc_col, clean_u)
+
+            if "Imagen" in df.columns:
+                imagen_col = df.columns.get_loc("Imagen")
+                url_col = df.columns.get_loc("Image URL") if "Image URL" in df.columns else None
+                path_col = df.columns.get_loc("Image Path") if "Image Path" in df.columns else None
+                data_start = 2
+                for i in range(df_rows):
+                    img_url = str(df.iat[i, url_col]).strip() if url_col is not None and _is_non_empty(df.iat[i, url_col]) else ""
+                    img_path = str(df.iat[i, path_col]).strip() if path_col is not None and _is_non_empty(df.iat[i, path_col]) else ""
+                    if img_url.startswith(("http://", "https://")):
+                        ws.write_url(data_start + i, imagen_col, img_url, string="Ver Imagen")
+                    elif img_path:
                         p = Path(img_path)
                         if p.exists():
-                            link = "file:///" + p.as_posix()
-                            ws.write_url(data_start + i, imagen_col, link, string="Ver Imagen")
+                            ws.write_url(data_start + i, imagen_col, "file:///" + p.resolve().as_posix(), string="Ver Imagen")
 
 # =========================
 # Reporting
@@ -727,15 +696,20 @@ def main(audit_mode: bool = False) -> None:
         logging.info("Leyendo Excel Vintage existente para modo incremental...")
         sections_old_preload = read_existing_excel(excel_path)
         for _, df_old in sections_old_preload:
-            if "Name" in df_old.columns:
-                 has_year = "Year" in df_old.columns
-                 for _, row in df_old.iterrows():
-                     n = str(row["Name"]).strip()
-                     y = str(row["Year"]).strip() if has_year else ""
-                     k = f"{n}|{y}"
-                     existing_keys.add(k)
+            if df_old is None or df_old.empty:
+                continue
+            for _, row in df_old.iterrows():
+                cid, _ = resolve_canonical_af411_id(
+                    figure_id=row.get("Figure ID"),
+                    image_url=row.get("Image URL"),
+                    image_path=row.get("Image Path"),
+                    detail_link=row.get("Detail Link"),
+                )
+                has_img = _is_non_empty(row.get("Image URL")) or _is_non_empty(row.get("Image Path"))
+                if cid and has_img:
+                    existing_keys.add(f"ID:{cid}")
         if len(existing_keys) > 0:
-            logging.info("Se encontraron %d figuras existentes en el Excel Vintage. Se omitirá su descarga (Modo Incremental).", len(existing_keys))
+            logging.info("Se encontraron %d figuras Vintage completas por ID canónico. Se omitirá su descarga (Modo Incremental).", len(existing_keys))
         else:
             logging.info("No se encontraron figuras Vintage previas. Se realizará una descarga completa del catálogo.")
 

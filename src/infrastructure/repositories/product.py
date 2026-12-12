@@ -34,6 +34,17 @@ class ProductRepository(BaseRepository[ProductModel]):
         target_url = normalize_url(offer_data["url"])
         if existing_offer is None:
             existing_offer = next((o for o in product.offers if normalize_url(o.url) == target_url), None)
+        if existing_offer is None and getattr(product, "id", None) is not None:
+            url_candidates = list({u for u in (target_url, offer_data["url"], f"{target_url}/") if u})
+            existing_offer = (
+                self.db.query(OfferModel)
+                .filter(
+                    OfferModel.product_id == product.id,
+                    OfferModel.url.in_(url_candidates),
+                )
+                .order_by(OfferModel.id.desc())
+                .first()
+            )
         current_price = float(offer_data["price"])
         alert_discount = None
         
@@ -43,6 +54,8 @@ class ProductRepository(BaseRepository[ProductModel]):
              self.db.add(product)
         
         if existing_offer:
+            if target_url and existing_offer.url != target_url:
+                existing_offer.url = target_url
             # Check for Price Changes
             if abs(existing_offer.price - current_price) > 0.01:
                  ph = PriceHistoryModel(offer_id=existing_offer.id, price=current_price)

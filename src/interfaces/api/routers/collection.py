@@ -14,38 +14,36 @@ from src.interfaces.api.deps import get_current_user, scope_user_id as _scope_us
 
 def trigger_excel_sync_background(user_id: int, product_id: int):
     try:
-        from src.domain.models import UserModel, ProductModel
-        from src.application.services.excel_manager import ExcelManager
-        from src.infrastructure.database_cloud import SessionCloud
         from pathlib import Path
-        
+        from src.application.services.excel_manager import ExcelManager
+        from src.domain.models import ProductModel, UserModel
+        from src.infrastructure.database_cloud import SessionCloud
+
         with SessionCloud() as db:
             user = db.query(UserModel).filter(UserModel.id == user_id).first()
             product = db.query(ProductModel).filter(ProductModel.id == product_id).first()
             if not user or not product:
                 return
-            
-            is_admin = (user.role or "").strip().lower() == "admin"
-            username = user.username
-            is_vintage = product.is_vintage or False
-            
+
+            username = user.username or f"user_{user_id}"
+            is_master_owner = username.strip().lower() == "david"
+            is_vintage = bool(product.is_vintage)
+
         project_root = Path(__file__).resolve().parents[4]
         motu_dir = (project_root / "data" / "MOTU").resolve()
-        
-        if is_admin:
-            if is_vintage:
-                excel_path = motu_dir / "lista_vintage.xlsx"
-            else:
-                excel_path = motu_dir / "lista_MOTU.xlsx"
+
+        if is_master_owner:
+            excel_path = motu_dir / ("lista_vintage.xlsx" if is_vintage else "lista_MOTU.xlsx")
         else:
-            safe_username = re.sub(r"[^A-Za-z0-9_-]", "_", username or "user")[:48]
-            excel_path = (motu_dir / f"lista_MOTU_{safe_username}.xlsx").resolve()
+            safe_username = re.sub(r"[^A-Za-z0-9_-]", "_", username)[:48] or f"user_{user_id}"
+            prefix = "lista_vintage" if is_vintage else "lista_MOTU"
+            excel_path = (motu_dir / f"{prefix}_{safe_username}.xlsx").resolve()
             if not excel_path.is_relative_to(motu_dir):
                 raise ValueError("Invalid Excel sync target path")
-            
-        if excel_path.exists():
+
+        if is_master_owner or excel_path.exists():
             manager = ExcelManager(str(excel_path))
-            manager.sync_acquisitions_from_db(user_id)
+            manager.sync_acquisitions_from_db(user_id, is_vintage=is_vintage, create_backup=False)
             logger.info(f"🔄 Automatically synchronized Excel at: {excel_path}")
     except Exception as e:
         logger.error(f"❌ Failed to auto-sync Excel: {e}")

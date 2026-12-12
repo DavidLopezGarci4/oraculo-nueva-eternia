@@ -43,8 +43,30 @@ SITE_BASE = "https://www.actionfigure411.com/"
 DESIRED_ORDER = [
     "Adquirido", "Name", "Wave", "Year", "Retail",
     "Popularity", "Momentum", "ASIN", "UPC", "US MSRP",
-    "Imagen", "Image Path", "Image URL", "Detail Link"
+    "Imagen", "Image Path", "Image URL", "Detail Link",
+    "Avg", "Currency", "Figure ID",
 ]
+
+from src.application.services.catalog_consolidation_service import (
+    clean_barcode_string,
+    clean_figure_id_str,
+    normalize_name_key,
+    resolve_canonical_af411_id,
+)
+
+
+def _normalize_portable_image_path(raw_path, default_subdir: str = "images") -> str:
+    if raw_path is None or (isinstance(raw_path, float) and pd.isna(raw_path)):
+        return ""
+    s = str(raw_path).strip().replace("\\", "/")
+    if not s or s.lower() in ("nan", "none"):
+        return ""
+    marker = "data/motu/"
+    idx = s.lower().find(marker)
+    if idx != -1:
+        return s[idx:].lstrip("/")
+    fname = os.path.basename(s)
+    return f"data/MOTU/{default_subdir}/{fname}" if fname else ""
 
 REQUEST_TIMEOUT = 60.0     # segundos por petición (Aumentado para GitHub Actions)
 POLITE_SLEEP = 1.0         # pausa entre peticiones (cortesía)
@@ -430,32 +452,39 @@ def process_table(
         else:
             cells = cells[:len(headers)]
 
-        # --- Extracción de Figure ID (Análisis Robustez) ---
+        # --- Extracción Triple de Figure ID (checkbox + Detail Link + Image) ---
         figure_id = ""
         input_box = tr.find("input", {"type": "checkbox"})
         if input_box and input_box.has_attr("figureid"):
             figure_id = input_box["figureid"]
 
-        # Construir clave actual para check incremental
-        name_val = cells[0] if len(cells) > 0 else ""
-        year_val = ""
-        if len(cells) > 2:
-            year_val = cells[2]
-        
-        current_key = f"{name_val}|{year_val}"
-        
-        is_existing = current_key in existing_keys
-        should_skip_detail = fast_mode or is_existing
-
-        row_data = ["No"] + cells
-
-        # Determine the name cell: 
+        # Determine the name cell:
         # ActionFigure411 checklists often have a Checkbox in the first column (tds[0]).
         # If tds[0] contains a checkbox, the name is in tds[1].
         is_checkbox_col = tds[0].find("input", {"type": "checkbox"}) is not None
         name_cell = tds[1] if is_checkbox_col and len(tds) > 1 else tds[0]
-        
+
         detail_link = extract_detail_link(name_cell)
+        detail_url_abs = urljoin(CHECKLIST_URL, detail_link) if detail_link else ""
+
+        canonical_fid, _ = resolve_canonical_af411_id(
+            figure_id=figure_id,
+            detail_link=detail_url_abs or detail_link,
+        )
+        figure_id = canonical_fid or clean_figure_id_str(figure_id) or ""
+
+        # Construir clave actual para check incremental (priorizando ID canónico de AF411)
+        name_val = cells[0] if len(cells) > 0 else ""
+        year_val = cells[2] if len(cells) > 2 else ""
+        current_key = f"ID:{figure_id}" if figure_id else f"{name_val}|{year_val}"
+
+        is_existing = (
+            (f"ID:{figure_id}" in existing_keys)
+            or (not figure_id and f"{name_val}|{year_val}" in existing_keys)
+        )
+        should_skip_detail = fast_mode or is_existing
+
+        row_data = ["No"] + cells
 
         image_url = None
         image_path_str = None
@@ -483,29 +512,37 @@ def process_table(
                 img_url = extract_image_url(html_text, SITE_BASE)
                 if img_url:
                     image_url = img_url
+                    rescued_fid, _ = resolve_canonical_af411_id(
+                        figure_id=figure_id,
+                        image_url=image_url,
+                        detail_link=detail_url,
+                    )
+                    if rescued_fid:
+                        figure_id = rescued_fid
                     original_name = Path(urllib.parse.urlparse(img_url).path).name
                     # Force file extension to WebP locally
                     image_name = f"{Path(original_name).stem}.webp"
                     image_path = images_dir / image_name
                     if download_image(session, img_url, image_path):
-                        image_path_str = str(image_path)
-                
+                        image_path_str = _normalize_portable_image_path(str(image_path), "images")
+
                 # Intelligence
                 intel = extract_deep_intelligence(html_text)
                 popularity = intel["collectors"]
                 momentum = intel["momentum"]
-                asin = intel["asin"]
-                upc = intel["upc"]
+                asin = clean_barcode_string(intel["asin"]) or ""
+                upc = clean_barcode_string(intel["upc"]) or ""
                 avg_market = intel["avg"]
                 us_msrp = intel["msrp"]
                 currency = intel["currency"]
-                
+
                 polite_pause()
         elif is_existing and not fast_mode:
-             # Si existe, NO descargamos
+             # Si existe completo, se fusionan sus metadatos en combine_sections
              pass
 
-        row_data += [popularity, momentum, asin, upc, avg_market, us_msrp, currency, detail_link, image_url, image_path_str, "", figure_id]
+        full_detail_link = urljoin(CHECKLIST_URL, detail_link) if detail_link else ""
+        row_data += [popularity, momentum, asin, upc, avg_market, us_msrp, currency, full_detail_link, image_url, image_path_str, "", figure_id]
         rows.append(row_data)
 
     # --- DEDUPLICAR COLUMNAS (Fix AssertionError: 10) ---
@@ -632,97 +669,239 @@ def make_key(df: pd.DataFrame) -> pd.DataFrame:
     df["__key__"] = df.apply(_join_row, axis=1)
     return df
 
+def _is_non_empty(val) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, float) and pd.isna(val):
+        return False
+    s = str(val).strip()
+    return bool(s) and s.lower() not in ("nan", "none", "null")
+
+
+def _safe_float(val) -> float:
+    if not _is_non_empty(val):
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    v, _ = clean_numeric(str(val))
+    return v
+
+
+def _coalesce_duplicate_row_dict(primary: dict, fallback: dict, *, live_wins_identity: bool) -> dict:
+    """
+    Merges two row dicts representing the same physical figure (matched by Canonical AF411 ID
+    or intra-subline Name).
+    - When `live_wins_identity=True`, `primary` is the fresh live AF411 row (so its Name, Wave,
+      Year, Retail, Detail Link win whenever non-empty), while missing intelligence/asset fields
+      (UPC, ASIN, Avg, US MSRP, Popularity, Image URL/Path, Adquirido) coalesce from `fallback`.
+    """
+    merged = dict(fallback)
+    identity_cols = ("Name", "Wave", "Year", "Retail", "Detail Link")
+    for col in identity_cols:
+        p_val = primary.get(col)
+        f_val = fallback.get(col)
+        if live_wins_identity:
+            merged[col] = p_val if _is_non_empty(p_val) else (f_val if _is_non_empty(f_val) else "")
+        else:
+            merged[col] = p_val if _is_non_empty(p_val) else (f_val if _is_non_empty(f_val) else "")
+
+    # Barcodes: clean string without '.0'; prefer fresh non-empty (fixes AF411 UPC swaps like #13977),
+    # otherwise preserve existing non-empty value.
+    for code_col in ("UPC", "ASIN"):
+        p_code = clean_barcode_string(primary.get(code_col))
+        f_code = clean_barcode_string(fallback.get(code_col))
+        merged[code_col] = p_code or f_code or ""
+
+    # Numeric market intelligence: never overwrite a positive benchmark with 0.0
+    for num_col in ("Avg", "US MSRP", "Popularity"):
+        p_num = _safe_float(primary.get(num_col))
+        f_num = _safe_float(fallback.get(num_col))
+        if num_col == "Popularity":
+            merged[num_col] = int(p_num) if p_num > 0 else int(f_num)
+        else:
+            merged[num_col] = p_num if p_num > 0 else f_num
+
+    p_mom = _safe_float(primary.get("Momentum"))
+    f_mom = _safe_float(fallback.get("Momentum"))
+    merged["Momentum"] = p_mom if (p_mom > 0 and p_mom != 1.0) else (f_mom if f_mom > 0 else 1.0)
+
+    p_curr = str(primary.get("Currency") or "").strip()
+    f_curr = str(fallback.get("Currency") or "").strip()
+    if _safe_float(primary.get("Avg")) > 0 and p_curr:
+        merged["Currency"] = p_curr
+    else:
+        merged["Currency"] = f_curr or p_curr or "USD"
+
+    for asset_col in ("Image URL", "Image Path"):
+        p_asset = primary.get(asset_col)
+        f_asset = fallback.get(asset_col)
+        chosen = p_asset if _is_non_empty(p_asset) else (f_asset if _is_non_empty(f_asset) else "")
+        if asset_col == "Image Path":
+            chosen = _normalize_portable_image_path(chosen, "images")
+        merged[asset_col] = chosen
+
+    # Adquirido: preserve 'Sí' if either had 'Sí' (authoritative user sync runs from Supabase)
+    p_adq = str(primary.get("Adquirido") or "").strip()
+    f_adq = str(fallback.get("Adquirido") or "").strip()
+    is_yes = p_adq.upper().startswith("S") or f_adq.upper().startswith("S")
+    merged["Adquirido"] = "Sí" if is_yes else "No"
+    merged["Imagen"] = "Ver Imagen" if (_is_non_empty(merged.get("Image URL")) or _is_non_empty(merged.get("Image Path"))) else ""
+
+    cid, _ = resolve_canonical_af411_id(
+        figure_id=primary.get("Figure ID") or fallback.get("Figure ID"),
+        image_url=merged.get("Image URL"),
+        image_path=merged.get("Image Path"),
+        detail_link=merged.get("Detail Link"),
+    )
+    merged["Figure ID"] = cid or clean_figure_id_str(primary.get("Figure ID")) or clean_figure_id_str(fallback.get("Figure ID")) or ""
+    return merged
+
+
 def combine_sections(
     sections_new: List[Tuple[str, pd.DataFrame]],
     sections_old: List[Tuple[str, pd.DataFrame]]
 ) -> List[Tuple[str, pd.DataFrame]]:
-    """Combina datos manteniendo estado 'Adquirido'."""
-    old_map = {t: df for t, df in sections_old}
+    """
+    Fusión canónica global entre todas las pestañas de ActionFigure411:
+    1. Agrupa globalmente por `Canonical AF411 ID` (extraído de `Figure ID`, `Image URL`,
+       `Image Path` y `Detail Link`), eliminando filas fantasma cuando ActionFigure411
+       cambia `Wave`, renombra una figura o la mueve de *Action Figures* a *Deluxe*/*Exclusives*.
+    2. Garantiza 0 duplicados de `Name` dentro de una misma pestaña/sub-línea, respetando
+       nombres legítimos iguales en sub-líneas distintas (`Origins` vs `Turtles of Grayskull`, etc.).
+    3. Preserva metadatos válidos (`UPC`, `ASIN`, `Avg`, `Image URL`, `Adquirido`) mediante coalescencia.
+    """
+    all_cols: List[str] = list(DESIRED_ORDER)
+    for _, df_any in list(sections_new) + list(sections_old):
+        for c in df_any.columns:
+            if c not in all_cols and not str(c).startswith("Unnamed"):
+                all_cols.append(c)
+
+    # 1. Indexar globalmente el Excel previo por ID canónico (coalesciendo duplicados previos)
+    global_old_by_id: dict[str, dict] = {}
+    old_custom_by_sheet: dict[str, List[dict]] = {}
+
+    for old_title, df_old in sections_old:
+        if df_old is None or df_old.empty:
+            continue
+        for _, row in df_old.iterrows():
+            rdict = {c: row[c] if c in df_old.columns else "" for c in all_cols}
+            name_str = str(rdict.get("Name") or "").strip()
+            if not _is_non_empty(name_str):
+                continue
+            cid, _ = resolve_canonical_af411_id(
+                figure_id=rdict.get("Figure ID"),
+                image_url=rdict.get("Image URL"),
+                image_path=rdict.get("Image Path"),
+                detail_link=rdict.get("Detail Link"),
+            )
+            rdict["Figure ID"] = cid or ""
+            rdict["UPC"] = clean_barcode_string(rdict.get("UPC")) or ""
+            rdict["ASIN"] = clean_barcode_string(rdict.get("ASIN")) or ""
+            rdict["Image Path"] = _normalize_portable_image_path(rdict.get("Image Path"), "images")
+
+            if cid and not cid.upper().startswith(("ORIG-", "VINT-")):
+                if cid in global_old_by_id:
+                    # Top-most valid old row takes priority over stale bottom duplicates
+                    global_old_by_id[cid] = _coalesce_duplicate_row_dict(
+                        global_old_by_id[cid], rdict, live_wins_identity=True
+                    )
+                else:
+                    global_old_by_id[cid] = rdict
+            else:
+                old_custom_by_sheet.setdefault(old_title, []).append(rdict)
+
+    # 2. Pre-detectar la última pestaña canónica donde aparece cada ID en el scrape vivo
+    # (por si AF411 listara temporalmente un ID en dos tablas de la misma página, gana la más específica)
+    canonical_target_sheet: dict[str, str] = {}
+    for title, df_new in sections_new:
+        if df_new is None or df_new.empty:
+            continue
+        for _, row in df_new.iterrows():
+            cid, _ = resolve_canonical_af411_id(
+                figure_id=row.get("Figure ID"),
+                image_url=row.get("Image URL"),
+                image_path=row.get("Image Path"),
+                detail_link=row.get("Detail Link"),
+            )
+            if cid:
+                # Specific sub-tabs (Deluxe / Exclusives / Beasts) beat generic Action Figures if listed twice
+                if cid not in canonical_target_sheet or "action figures" in canonical_target_sheet[cid].lower():
+                    canonical_target_sheet[cid] = title
+
+    emitted_ids: Set[str] = set()
     result: List[Tuple[str, pd.DataFrame]] = []
 
-    def _dedupe_index(dfk: pd.DataFrame) -> pd.DataFrame:
-        if not dfk.index.has_duplicates:
-            return dfk
-        counts = {}
-        new_index = []
-        for k in dfk.index:
-            n = counts.get(k, 0)
-            new_index.append(k if n == 0 else f"{k}#{n}")
-            counts[k] = n + 1
-        dfk = dfk.copy()
-        dfk.index = new_index
-        return dfk
-
     for title, df_new in sections_new:
-        df_old = old_map.get(title, pd.DataFrame())
+        sheet_rows_by_key: dict[str, dict] = {}
+        sheet_name_to_key: dict[str, str] = {}
 
-        # Alinea columnas de forma segura (Evita AssertionError 10 en pandas)
-        new_cols = df_new.columns.tolist()
-        old_cols = df_old.columns.tolist()
-        
-        # Combinamos todas las columnas únicas de ambos
-        all_unique_cols = list(dict.fromkeys(new_cols + old_cols))
-        
-        # Definimos las columnas finales basadas en el orden deseado + extras
-        final_cols = [c for c in DESIRED_ORDER if c in all_unique_cols]
-        final_cols += [c for c in all_unique_cols if c not in final_cols]
+        if df_new is not None and not df_new.empty:
+            for _, row in df_new.iterrows():
+                rdict = {c: row[c] if c in df_new.columns else "" for c in all_cols}
+                name_str = str(rdict.get("Name") or "").strip()
+                if not _is_non_empty(name_str):
+                    continue
 
-        def _safe_align(df, target_cols):
-            if df.empty:
-                return pd.DataFrame(columns=target_cols)
-            # Aseguramos que existan todas las columnas antes del reindex
-            for c in target_cols:
-                if c not in df.columns:
-                    df[c] = ""
-            return df[target_cols]
+                cid, _ = resolve_canonical_af411_id(
+                    figure_id=rdict.get("Figure ID"),
+                    image_url=rdict.get("Image URL"),
+                    image_path=rdict.get("Image Path"),
+                    detail_link=rdict.get("Detail Link"),
+                )
+                if cid and canonical_target_sheet.get(cid) not in (None, title):
+                    continue
 
-        df_new = _safe_align(df_new.copy(), final_cols)
-        df_old = _safe_align(df_old.copy(), final_cols)
+                if cid and cid in global_old_by_id:
+                    rdict = _coalesce_duplicate_row_dict(
+                        rdict, global_old_by_id[cid], live_wins_identity=True
+                    )
+                else:
+                    rdict = _coalesce_duplicate_row_dict(rdict, {}, live_wins_identity=True)
 
-        df_new_k = make_key(df_new).set_index("__key__", drop=False)
-        df_old_k = make_key(df_old).set_index("__key__", drop=False)
+                norm_nm = normalize_name_key(rdict.get("Name"))
+                row_key = f"ID:{cid}" if cid else f"NAME:{norm_nm}"
 
-        df_new_k = _dedupe_index(df_new_k)
-        df_old_k = _dedupe_index(df_old_k)
+                # Intra-subline Name uniqueness & ID deduplication
+                existing_key = None
+                if row_key in sheet_rows_by_key:
+                    existing_key = row_key
+                elif norm_nm in sheet_name_to_key:
+                    cand_key = sheet_name_to_key[norm_nm]
+                    cand_cid = sheet_rows_by_key[cand_key].get("Figure ID") or ""
+                    if not cid or not cand_cid or cid == cand_cid:
+                        existing_key = cand_key
 
-        final_rows = []
+                if existing_key:
+                    sheet_rows_by_key[existing_key] = _coalesce_duplicate_row_dict(
+                        sheet_rows_by_key[existing_key], rdict, live_wins_identity=True
+                    )
+                else:
+                    if cid and cid in emitted_ids:
+                        continue
+                    sheet_rows_by_key[row_key] = rdict
+                    sheet_name_to_key[norm_nm] = row_key
+                    if cid:
+                        emitted_ids.add(cid)
 
-        # Filas nuevas (Web)
-        for k in df_new_k.index:
-            if k in df_old_k.index:
-                old_row = df_old_k.loc[k].copy()
-                
-                # INYECCIÓN DE FIGURE ID ROBUSTA
-                # Si tenemos un ID nuevo (de la web), lo forzamos en la fila vieja
-                # para ir migrando gradualmente a IDs sin perder datos viejos (imágenes, notas).
-                if "Figure ID" in df_new_k.columns:
-                     new_id = df_new_k.loc[k].get("Figure ID", "")
-                     if new_id:
-                         old_row["Figure ID"] = new_id
-                
-                # En modo incremental, df_new puede venir sin imágenes (saltado).
-                # Por tanto, si existe en old, casi siempre preferimos old_row (con sus imágenes ya bajadas).
-                # Solo actualizamos el status Adquirido si fuera logicamente posible, pero
-                # aqui simplemente mantenemos el estado del excel previo.
-                # Si el usuario quiere refrescar metadatos completos, debería borrar el Excel o filas especificas.
-                final_rows.append(old_row)
-            else:
-                new_row = df_new_k.loc[k].copy()
-                # Correct logic for NEW item: Adquirido = No
-                new_row["Adquirido"] = "No"
-                final_rows.append(new_row)
+        # Preservar ítems custom de Supabase (`ORIG-*`) que vivían en esta pestaña sin duplicar Name
+        for custom_row in old_custom_by_sheet.get(title, []):
+            c_fid = str(custom_row.get("Figure ID") or "").strip()
+            norm_nm = normalize_name_key(custom_row.get("Name"))
+            if not norm_nm or norm_nm in sheet_name_to_key:
+                continue
+            if c_fid and c_fid in emitted_ids:
+                continue
+            rk = f"ID:{c_fid}" if c_fid else f"NAME:{norm_nm}"
+            sheet_rows_by_key[rk] = _coalesce_duplicate_row_dict(custom_row, {}, live_wins_identity=True)
+            sheet_name_to_key[norm_nm] = rk
+            if c_fid:
+                emitted_ids.add(c_fid)
 
-        # Filas viejas perdidas (que ya no están en la web?)
-        for k in df_old_k.index:
-            if k not in df_new_k.index:
-                final_rows.append(df_old_k.loc[k].copy())
-
-        df_final = pd.DataFrame(final_rows, columns=final_cols)
-
+        final_rows = list(sheet_rows_by_key.values())
+        df_final = pd.DataFrame(final_rows, columns=all_cols) if final_rows else pd.DataFrame(columns=all_cols)
         existing_in_desired = [c for c in DESIRED_ORDER if c in df_final.columns]
         remaining_cols = [c for c in df_final.columns if c not in existing_in_desired]
         df_final = df_final.reindex(columns=existing_in_desired + remaining_cols)
-
         result.append((title, df_final))
 
     return result
@@ -778,17 +957,27 @@ def write_excel_with_links(
                     "type": "cell", "criteria": "==", "value": '"No"', "format": fmt_red
                 })
 
-            if "Imagen" in df.columns and "Image Path" in df.columns:
-                imagen_col = df.columns.get_loc("Imagen")
-                path_col = df.columns.get_loc("Image Path")
+            if "UPC" in df.columns:
+                upc_col = df.columns.get_loc("UPC")
                 data_start = 2
                 for i in range(df_rows):
-                    img_path = df.iat[i, path_col]
-                    if img_path:
+                    clean_u = clean_barcode_string(df.iat[i, upc_col]) or ""
+                    ws.write_string(data_start + i, upc_col, clean_u)
+
+            if "Imagen" in df.columns:
+                imagen_col = df.columns.get_loc("Imagen")
+                url_col = df.columns.get_loc("Image URL") if "Image URL" in df.columns else None
+                path_col = df.columns.get_loc("Image Path") if "Image Path" in df.columns else None
+                data_start = 2
+                for i in range(df_rows):
+                    img_url = str(df.iat[i, url_col]).strip() if url_col is not None and _is_non_empty(df.iat[i, url_col]) else ""
+                    img_path = str(df.iat[i, path_col]).strip() if path_col is not None and _is_non_empty(df.iat[i, path_col]) else ""
+                    if img_url.startswith(("http://", "https://")):
+                        ws.write_url(data_start + i, imagen_col, img_url, string="Ver Imagen")
+                    elif img_path:
                         p = Path(img_path)
                         if p.exists():
-                            link = "file:///" + p.as_posix()
-                            ws.write_url(data_start + i, imagen_col, link, string="Ver Imagen")
+                            ws.write_url(data_start + i, imagen_col, "file:///" + p.resolve().as_posix(), string="Ver Imagen")
 
 # =========================
 # Reporting
@@ -843,23 +1032,34 @@ def main(audit_mode: bool = False) -> None:
     
     session = build_session()
     
-    # 1. Leer Excel PREVIO para incrementalidad
+    # 1. Leer Excel PREVIO para incrementalidad basada en ID canónico completo
     existing_keys = set()
     if not audit_mode:
         logging.info("Leyendo Excel existente para modo incremental...")
         sections_old_preload = read_existing_excel(excel_path)
         for _, df_old in sections_old_preload:
-            if "Name" in df_old.columns:
-                 has_year = "Year" in df_old.columns
-                 for _, row in df_old.iterrows():
-                     n = str(row["Name"]).strip()
-                     y = str(row["Year"]).strip() if has_year else ""
-                     k = f"{n}|{y}"
-                     existing_keys.add(k)
+            if df_old is None or df_old.empty:
+                continue
+            for _, row in df_old.iterrows():
+                cid, _ = resolve_canonical_af411_id(
+                    figure_id=row.get("Figure ID"),
+                    image_url=row.get("Image URL"),
+                    image_path=row.get("Image Path"),
+                    detail_link=row.get("Detail Link"),
+                )
+                has_img = _is_non_empty(row.get("Image URL")) or _is_non_empty(row.get("Image Path"))
+                has_intel = (
+                    bool(clean_barcode_string(row.get("UPC")))
+                    or bool(clean_barcode_string(row.get("ASIN")))
+                    or (_safe_float(row.get("Avg")) > 0)
+                )
+                # Solo omitimos visita de ficha si ya tiene ID canónico, imagen y metadatos básicos
+                if cid and has_img and has_intel:
+                    existing_keys.add(f"ID:{cid}")
         if len(existing_keys) > 0:
-            logging.info("Se encontraron %d figuras existentes en el Excel. Se omitirá su descarga (Modo Incremental).", len(existing_keys))
+            logging.info("Se encontraron %d figuras completas por ID canónico. Se omitirá su re-descarga (Modo Incremental).", len(existing_keys))
         else:
-            logging.info("No se encontraron figuras previas. Se realizará una descarga completa del catálogo.")
+            logging.info("No se encontraron figuras previas completas. Se realizará descarga completa del catálogo.")
 
     logging.info("Descargando página índice...")
     resp = safe_get(session, CHECKLIST_URL)
