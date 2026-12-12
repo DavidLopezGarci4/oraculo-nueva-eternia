@@ -145,6 +145,10 @@ function App() {
       setIsUnauthorized(false);
       const data = await getUserSettings(userId);
       setCurrentUser(data);
+      if (data?.id && data.id !== userId) {
+        setActiveUserId(data.id);
+        localStorage.setItem('active_user_id', data.id.toString());
+      }
     } catch (err: any) {
       console.error("Failed to fetch current user", err);
       const status = err.response?.status;

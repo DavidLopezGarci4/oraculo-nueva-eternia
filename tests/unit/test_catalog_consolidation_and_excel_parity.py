@@ -692,3 +692,135 @@ def test_repository_add_offer_deduplicates_uncommitted_and_slash_variant_urls():
         hist = db.query(PriceHistoryModel).filter_by(offer_id=off1.id).all()
         assert sorted(h.price for h in hist) == [13.99, 22.99]
 
+
+def test_cors_exposes_content_disposition_for_per_user_excel_filenames():
+    from fastapi.middleware.cors import CORSMiddleware
+    from src.interfaces.api.main import app
+
+    cors_middlewares = [m for m in app.user_middleware if m.cls is CORSMiddleware]
+    assert len(cors_middlewares) == 1
+    expose_headers = cors_middlewares[0].kwargs.get("expose_headers") or []
+    assert "Content-Disposition" in expose_headers
+
+
+def test_guardian_excel_export_endpoints_per_user_fortaleza_and_config_isolation(client, monkeypatch, tmp_path):
+    import io
+    from openpyxl import load_workbook
+    from tests.conftest import API_KEY
+    import src.interfaces.api.routers.collection as collection_router_mod
+    from src.application.services.guardian_service import GuardianService
+
+    # Route temporary exports to isolated tmp_path so tests leave zero files in data/temp_exports
+    orig_modern = GuardianService.export_collection_to_excel
+    orig_vintage = GuardianService.export_vintage_collection_to_excel
+
+    def _count_owned_in_xlsx_bytes(raw_bytes: bytes) -> tuple[int, set[str]]:
+        wb = load_workbook(io.BytesIO(raw_bytes))
+        owned_fids: set[str] = set()
+        total = 0
+        for sname in wb.sheetnames:
+            ws = wb[sname]
+            rows = list(ws.iter_rows(values_only=True))
+            header_idx = next(
+                (i for i, r in enumerate(rows[:5]) if r and "Name" in r and "Figure ID" in r),
+                None,
+            )
+            if header_idx is None:
+                continue
+            headers = [str(c or "").strip() for c in rows[header_idx]]
+            i_acq = headers.index("Adquirido")
+            i_fid = headers.index("Figure ID")
+            for r in rows[header_idx + 1 :]:
+                if not r or not any(r):
+                    continue
+                total += 1
+                if str(r[i_acq] or "").strip() == "Sí":
+                    owned_fids.add(str(r[i_fid] or "").strip())
+        return total, owned_fids
+
+    # 1. Unauthenticated download is blocked (401)
+    unauth = client.get("/api/guardian/export/excel")
+    assert unauth.status_code == 401
+
+    # 2. Register two distinct users: hero_alpha & hero_beta (viewer role)
+    alpha_acc = {"username": "HeroAlpha", "email": "heroalpha@test.com", "password": "alpha-password-123"}
+    beta_acc = {"username": "HeroBeta", "email": "herobeta@test.com", "password": "beta-password-123"}
+    for acc in (alpha_acc, beta_acc):
+        r = client.post("/api/auth/register", json=acc)
+        assert r.status_code == 200, r.text
+
+    alpha_login = client.post("/api/auth/login", json={"email": alpha_acc["email"], "password": alpha_acc["password"]}).json()
+    beta_login = client.post("/api/auth/login", json={"email": beta_acc["email"], "password": beta_acc["password"]}).json()
+    alpha_id = alpha_login["user"]["id"]
+    beta_id = beta_login["user"]["id"]
+    beta_headers = {"Authorization": f"Bearer {beta_login['access_token']}"}
+
+    # Promote HeroAlpha to admin (simulating David/admin in Configuración) and seed Modern + Vintage collections
+    from src.interfaces.api.deps import create_access_token, invalidate_user_auth_cache
+
+    with collection_router_mod.SessionCloud() as db:
+        alpha_user = db.query(UserModel).filter(UserModel.id == alpha_id).one()
+        alpha_user.role = "admin"
+        mod_a = ProductModel(name="He-Man Alpha", figure_id="91001", sub_category="Origins", is_vintage=False)
+        mod_b = ProductModel(name="Skeletor Beta", figure_id="91002", sub_category="Origins", is_vintage=False)
+        vint_b = ProductModel(
+            name="Battle Cat Vintage",
+            figure_id="92001",
+            sub_category="Masters of the Universe Vintage",
+            is_vintage=True,
+        )
+        db.add_all([mod_a, mod_b, vint_b])
+        db.flush()
+        db.add_all([
+            CollectionItemModel(product_id=mod_a.id, owner_id=alpha_id, acquired=True, purchase_price=25.0),
+            CollectionItemModel(product_id=mod_b.id, owner_id=beta_id, acquired=True, purchase_price=30.0),
+            CollectionItemModel(product_id=vint_b.id, owner_id=beta_id, acquired=True, purchase_price=95.0),
+        ])
+        db.commit()
+
+    invalidate_user_auth_cache(alpha_id)
+    admin_headers = {"Authorization": f"Bearer {create_access_token(alpha_id, 'admin')}"}
+
+    def _patched_modern(db, uid):
+        out = tmp_path / f"mod_{uid}.xlsx"
+        user = db.query(UserModel).filter(UserModel.id == uid).first()
+        uname = user.username if user else f"user_{uid}"
+        out = tmp_path / f"Coleccion_{uname}_20261212.xlsx"
+        CatalogExcelService.export_excel_from_db(db, out, user_id=uid, is_vintage=False, reference_excel_path=None)
+        return str(out)
+
+    def _patched_vintage(db, uid):
+        user = db.query(UserModel).filter(UserModel.id == uid).first()
+        uname = user.username if user else f"user_{uid}"
+        out = tmp_path / f"Coleccion_Vintage_{uname}_20261212.xlsx"
+        CatalogExcelService.export_excel_from_db(db, out, user_id=uid, is_vintage=True, reference_excel_path=None)
+        return str(out)
+
+    monkeypatch.setattr(GuardianService, "export_collection_to_excel", staticmethod(_patched_modern))
+    monkeypatch.setattr(GuardianService, "export_vintage_collection_to_excel", staticmethod(_patched_vintage))
+
+    try:
+        # 3. Viewer (HeroBeta) downloading from Fortaleza — even if passing alpha_id, gets strictly THEIR OWN list!
+        resp_beta_mod = client.get(f"/api/guardian/export/excel?user_id={alpha_id}", headers=beta_headers)
+        assert resp_beta_mod.status_code == 200
+        assert "Coleccion_HeroBeta_" in resp_beta_mod.headers.get("content-disposition", "")
+        _, beta_mod_owned = _count_owned_in_xlsx_bytes(resp_beta_mod.content)
+        assert beta_mod_owned == {"91002"}
+
+        resp_beta_vint = client.get("/api/guardian/export/excel/vintage", headers=beta_headers)
+        assert resp_beta_vint.status_code == 200
+        assert "Coleccion_Vintage_HeroBeta_" in resp_beta_vint.headers.get("content-disposition", "")
+        _, beta_vint_owned = _count_owned_in_xlsx_bytes(resp_beta_vint.content)
+        assert beta_vint_owned == {"92001"}
+
+        # 4. Admin downloading HeroAlpha's list from Configuración gets HeroAlpha's exact list
+        resp_admin_alpha = client.get(f"/api/guardian/export/excel?user_id={alpha_id}", headers=admin_headers)
+        assert resp_admin_alpha.status_code == 200
+        assert "Coleccion_HeroAlpha_" in resp_admin_alpha.headers.get("content-disposition", "")
+        _, alpha_mod_owned = _count_owned_in_xlsx_bytes(resp_admin_alpha.content)
+        assert alpha_mod_owned == {"91001"}
+    finally:
+        monkeypatch.setattr(GuardianService, "export_collection_to_excel", orig_modern)
+        monkeypatch.setattr(GuardianService, "export_vintage_collection_to_excel", orig_vintage)
+
+

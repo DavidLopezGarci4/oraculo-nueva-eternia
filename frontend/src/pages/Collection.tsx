@@ -21,7 +21,8 @@ import {
     ArrowUp,
     ArrowDown,
     PenTool,
-    Cpu
+    Cpu,
+    FileSpreadsheet
 } from 'lucide-react';
 import PowerSwordLoader from '../components/ui/PowerSwordLoader';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -93,9 +94,38 @@ const Collection: React.FC<CollectionProps> = ({ searchQuery = "", isVintageOnly
     const [conditionFilter, setConditionFilter] = useState<string>('all');
     const [selectedChips, setSelectedChips] = useState<string[]>([]);
 
-    // Contexto de Autenticación (Fase 8.2)
-    const activeUserId = parseInt(localStorage.getItem('active_user_id') || '2');
+    // Contexto de Autenticación (Fase 8.2): prioriza el héroe autenticado/activo recibido por sesión
+    const storedUserId = parseInt(localStorage.getItem('active_user_id') || '', 10);
+    const activeUserId = user?.id ?? (Number.isFinite(storedUserId) && storedUserId > 0 ? storedUserId : 2);
+    const activeUsername = user?.username;
     const isAdmin = isUserAdmin(user);
+    const [exportingKind, setExportingKind] = useState<'modern' | 'vintage' | 'sqlite' | null>(null);
+    const [exportFeedback, setExportFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+
+    const handlePersonalExport = async (kind: 'modern' | 'vintage' | 'sqlite') => {
+        if (exportingKind) return;
+        setExportingKind(kind);
+        setExportFeedback(null);
+        try {
+            let filename = '';
+            if (kind === 'modern') {
+                filename = await exportCollectionExcel(activeUserId, activeUsername);
+            } else if (kind === 'vintage') {
+                filename = await exportCollectionExcelVintage(activeUserId, activeUsername);
+            } else {
+                filename = await exportCollectionSqlite(activeUserId, activeUsername);
+            }
+            setExportFeedback({ ok: true, message: `Lista descargada: ${filename}` });
+            window.setTimeout(() => {
+                setExportFeedback((prev) => (prev?.message.includes(filename) ? null : prev));
+            }, 6000);
+        } catch (error) {
+            console.error('Export error:', error);
+            setExportFeedback({ ok: false, message: 'No se pudo generar el archivo. Reintenta en unos segundos.' });
+        } finally {
+            setExportingKind(null);
+        }
+    };
 
     const updateMutation = useMutation({
         mutationFn: ({ id, data }: { id: number, data: any }) => updateProduct(id, data),
@@ -266,42 +296,90 @@ const Collection: React.FC<CollectionProps> = ({ searchQuery = "", isVintageOnly
                         </p>
                     </div>
 
-                    {/* Export Buttons Dock */}
-                    <div className="flex flex-row gap-2 mt-1">
-                        <button
-                            onClick={async () => {
-                                try {
-                                    if (isVintageOnly) {
-                                        await exportCollectionExcelVintage(activeUserId);
-                                    } else {
-                                        await exportCollectionExcel(activeUserId);
-                                    }
-                                    alert('📊 Excel: Tu colección ha sido exportada con éxito.');
-                                } catch (error) {
-                                    console.error('Export error:', error);
-                                    alert('❌ Error al exportar Excel.');
+                    {/* Export Buttons Dock: Descarga personal por usuario desde su Fortaleza */}
+                    <div className="flex flex-col gap-1.5 mt-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <button
+                                type="button"
+                                disabled={exportingKind !== null}
+                                onClick={() => handlePersonalExport(isVintageOnly ? 'vintage' : 'modern')}
+                                title={
+                                    isVintageOnly
+                                        ? `Descargar lista Excel Vintage actualizada de ${activeUsername || 'tu Fortaleza'}`
+                                        : `Descargar lista Excel Nueva Eternia actualizada de ${activeUsername || 'tu Fortaleza'}`
                                 }
-                            }}
-                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-green-500/10 text-green-400 border border-green-500/20 text-[9px] font-black uppercase tracking-widest hover:bg-green-500 hover:text-white transition-all shadow-md cursor-pointer"
-                        >
-                            <Download className="h-3 w-3" />
-                            <span>Excel</span>
-                        </button>
-                        <button
-                            onClick={async () => {
-                                try {
-                                    await exportCollectionSqlite(activeUserId);
-                                    alert('🗄️ SQLite: Bóveda portátil generada con éxito.');
-                                } catch (error) {
-                                    console.error('Export error:', error);
-                                    alert('❌ Error al exportar SQLite.');
+                                className={`min-h-[36px] flex items-center gap-2 px-3.5 py-2 rounded-xl border text-[10px] font-black uppercase tracking-wider transition-all shadow-md cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
+                                    isVintageOnly
+                                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/35 hover:bg-amber-500 hover:text-black'
+                                        : 'bg-green-500/15 text-green-300 border-green-500/35 hover:bg-green-500 hover:text-white'
+                                }`}
+                            >
+                                {exportingKind === (isVintageOnly ? 'vintage' : 'modern') ? (
+                                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                    <FileSpreadsheet className="h-3.5 w-3.5" />
+                                )}
+                                <span>
+                                    {exportingKind === (isVintageOnly ? 'vintage' : 'modern')
+                                        ? 'Generando Excel...'
+                                        : isVintageOnly
+                                        ? `Descargar Mi Lista Excel Vintage${activeUsername ? ` (${activeUsername})` : ''}`
+                                        : `Descargar Mi Lista Excel${activeUsername ? ` (${activeUsername})` : ''}`}
+                                </span>
+                            </button>
+
+                            <button
+                                type="button"
+                                disabled={exportingKind !== null}
+                                onClick={() => handlePersonalExport(isVintageOnly ? 'modern' : 'vintage')}
+                                title={
+                                    isVintageOnly
+                                        ? `Descargar también tu lista Excel de Nueva Eternia`
+                                        : `Descargar también tu lista Excel Vintage`
                                 }
-                            }}
-                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 text-[9px] font-black uppercase tracking-widest hover:bg-indigo-500 hover:text-white transition-all shadow-md cursor-pointer"
-                        >
-                            <Database className="h-3 w-3" />
-                            <span>SQLite</span>
-                        </button>
+                                className="min-h-[36px] flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/[0.04] text-white/75 border border-white/10 text-[9px] font-black uppercase tracking-widest hover:bg-white/10 hover:text-white transition-all shadow-md cursor-pointer disabled:opacity-50 disabled:cursor-wait"
+                            >
+                                {exportingKind === (isVintageOnly ? 'modern' : 'vintage') ? (
+                                    <RefreshCw className="h-3 w-3 animate-spin" />
+                                ) : (
+                                    <Download className="h-3 w-3" />
+                                )}
+                                <span>{isVintageOnly ? 'Excel Nueva Eternia' : 'Excel Vintage'}</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                disabled={exportingKind !== null}
+                                onClick={() => handlePersonalExport('sqlite')}
+                                title="Descargar copia portátil SQLite de tu Fortaleza"
+                                className="min-h-[36px] flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 text-[9px] font-black uppercase tracking-widest hover:bg-indigo-500 hover:text-white transition-all shadow-md cursor-pointer disabled:opacity-50 disabled:cursor-wait"
+                            >
+                                {exportingKind === 'sqlite' ? (
+                                    <RefreshCw className="h-3 w-3 animate-spin" />
+                                ) : (
+                                    <Database className="h-3 w-3" />
+                                )}
+                                <span>SQLite</span>
+                            </button>
+                        </div>
+
+                        {exportFeedback && (
+                            <div
+                                role="status"
+                                className={`inline-flex items-center gap-1.5 w-fit px-2.5 py-1 rounded-lg border text-[10px] font-mono font-bold ${
+                                    exportFeedback.ok
+                                        ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                                        : 'bg-red-500/10 border-red-500/25 text-red-300'
+                                }`}
+                            >
+                                {exportFeedback.ok ? (
+                                    <Check className="h-3 w-3 shrink-0" />
+                                ) : (
+                                    <AlertCircle className="h-3 w-3 shrink-0" />
+                                )}
+                                <span>{exportFeedback.message}</span>
+                            </div>
+                        )}
                     </div>
                 </div>
 

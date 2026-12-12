@@ -464,6 +464,7 @@ app.add_middleware(
         "X-Device-Name",
         "X-Extension-Key",
     ],
+    expose_headers=["Content-Disposition"],
 )
 
 

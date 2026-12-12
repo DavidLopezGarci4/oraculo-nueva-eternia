@@ -36,6 +36,7 @@ import {
     deleteHero,
     syncExcel,
     exportCollectionExcel,
+    exportCollectionExcelVintage,
     exportCollectionSqlite,
     updateUserLocation,
     updateUserPublicShowcase,
@@ -483,7 +484,9 @@ const Config: React.FC<ConfigProps> = ({ user, onUserUpdate, onIdentityChange })
 
     const queryClient = useQueryClient();
 
-    const activeUserId = parseInt(localStorage.getItem('active_user_id') || '2');
+    const storedUserId = parseInt(localStorage.getItem('active_user_id') || '', 10);
+    const activeUserId = user?.id ?? (Number.isFinite(storedUserId) && storedUserId > 0 ? storedUserId : 2);
+    const [exportingExcelKey, setExportingExcelKey] = useState<string | null>(null);
 
     useEffect(() => {
         if (user && !isUserAdmin(user) && activeTab !== 'system') {
@@ -855,20 +858,41 @@ const Config: React.FC<ConfigProps> = ({ user, onUserUpdate, onIdentityChange })
         }
     };
 
-    const handleExportExcelAdmin = async (userId: number) => {
+    const handleExportExcelAdmin = async (userId: number, username?: string) => {
+        if (exportingExcelKey) return;
+        const resolvedUsername = username || heroes.find((h) => h.id === userId)?.username || (user?.id === userId ? user.username : undefined);
+        setExportingExcelKey(`modern-${userId}`);
         try {
-            await exportCollectionExcel(userId);
-            alert('📦 Bóveda Digital: Excel generado y descargado con éxito.');
+            const filename = await exportCollectionExcel(userId, resolvedUsername);
+            alert(`📦 Bóveda Digital: Excel Nueva Eternia descargado (${filename}).`);
         } catch (error) {
             console.error('Error exporting excel:', error);
-            alert('❌ Error al exportar Excel.');
+            alert('❌ Error al exportar Excel Nueva Eternia.');
+        } finally {
+            setExportingExcelKey(null);
         }
     };
 
-    const handleExportSqliteAdmin = async (userId: number) => {
+    const handleExportExcelVintageAdmin = async (userId: number, username?: string) => {
+        if (exportingExcelKey) return;
+        const resolvedUsername = username || heroes.find((h) => h.id === userId)?.username || (user?.id === userId ? user.username : undefined);
+        setExportingExcelKey(`vintage-${userId}`);
         try {
-            await exportCollectionSqlite(userId);
-            alert('🗄️ Bóveda Digital: SQLite generado y descargado con éxito.');
+            const filename = await exportCollectionExcelVintage(userId, resolvedUsername);
+            alert(`📦 Bóveda Digital: Excel Vintage descargado (${filename}).`);
+        } catch (error) {
+            console.error('Error exporting vintage excel:', error);
+            alert('❌ Error al exportar Excel Vintage.');
+        } finally {
+            setExportingExcelKey(null);
+        }
+    };
+
+    const handleExportSqliteAdmin = async (userId: number, username?: string) => {
+        try {
+            const resolvedUsername = username || heroes.find((h) => h.id === userId)?.username || (user?.id === userId ? user.username : undefined);
+            const filename = await exportCollectionSqlite(userId, resolvedUsername);
+            alert(`🗄️ Bóveda Digital: SQLite descargado (${filename}).`);
         } catch (error) {
             console.error('Error exporting sqlite:', error);
             alert('❌ Error al exportar SQLite.');
@@ -983,6 +1007,12 @@ const Config: React.FC<ConfigProps> = ({ user, onUserUpdate, onIdentityChange })
                         setShowCalibrator={setShowCalibrator}
                         syncingExcel={syncingExcel}
                         handleSyncExcel={handleSyncExcel}
+                        exportingExcelKey={exportingExcelKey}
+                        handleDownloadPersonalExcel={(isVintage) =>
+                            isVintage
+                                ? handleExportExcelVintageAdmin(activeUserId, user?.username)
+                                : handleExportExcelAdmin(activeUserId, user?.username)
+                        }
                         runningMaintenance={runningMaintenance}
                         handleRunMaintenance={handleRunMaintenance}
                         setResetStep={setResetStep}
@@ -1053,7 +1083,9 @@ const Config: React.FC<ConfigProps> = ({ user, onUserUpdate, onIdentityChange })
                             onIdentityChange={onIdentityChange}
                             handleUpdateRole={handleUpdateRole}
                             handleExportExcelAdmin={handleExportExcelAdmin}
+                            handleExportExcelVintageAdmin={handleExportExcelVintageAdmin}
                             handleExportSqliteAdmin={handleExportSqliteAdmin}
+                            exportingExcelKey={exportingExcelKey}
                             handlePasswordReset={handlePasswordReset}
                             handleDeleteHero={handleDeleteHero}
                             devices={devices}

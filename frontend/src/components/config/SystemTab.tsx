@@ -50,6 +50,8 @@ interface SystemTabProps {
     setShowCalibrator: (v: boolean) => void;
     syncingExcel: boolean;
     handleSyncExcel: () => void;
+    exportingExcelKey?: string | null;
+    handleDownloadPersonalExcel?: (isVintage?: boolean) => void;
     runningMaintenance: boolean;
     handleRunMaintenance: () => void;
     setResetStep: (n: number) => void;
@@ -80,6 +82,8 @@ export default function SystemTab({
     setShowCalibrator,
     syncingExcel,
     handleSyncExcel,
+    exportingExcelKey,
+    handleDownloadPersonalExcel,
     runningMaintenance,
     handleRunMaintenance,
     setResetStep,
@@ -1027,21 +1031,53 @@ export default function SystemTab({
                                     </div>
                                 </div>
                                 <p className="text-[11px] text-white/50 leading-relaxed">
-                                    Actualiza automáticamente la columna de adquisiciones en tu archivo Excel local de MOTU para control humano.
+                                    Descarga tu lista Excel canónica directamente desde Supabase (sin duplicados) o sincroniza el archivo maestro local del servidor.
                                 </p>
                                 <div className="p-3 rounded-2xl bg-white/[0.02] border border-white/5 text-[9px] text-white/60 space-y-1">
                                     <div className="text-white/40 uppercase font-black text-[8px]">Última sincronización:</div>
                                     <div className="font-mono text-green-400 font-bold">{formatLastRun(lastExcelSync)}</div>
                                 </div>
                             </div>
-                            <div className="pt-4">
+                            <div className="pt-4 space-y-2">
+                                {handleDownloadPersonalExcel && (
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={() => handleDownloadPersonalExcel(false)}
+                                            disabled={Boolean(exportingExcelKey)}
+                                            title={`Descargar lista Excel Nueva Eternia de ${user?.username || 'David'}`}
+                                            className={`w-full bg-emerald-500/15 hover:bg-emerald-500 text-emerald-300 hover:text-white border border-emerald-500/30 px-3 py-2.5 rounded-2xl text-[9px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${exportingExcelKey ? 'opacity-50 cursor-wait' : ''}`}
+                                        >
+                                            {exportingExcelKey === `modern-${user?.id ?? 2}` ? (
+                                                <RefreshCw className="h-3 w-3 animate-spin" />
+                                            ) : (
+                                                <Download className="h-3 w-3" />
+                                            )}
+                                            <span>Excel Nueva Eternia</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => handleDownloadPersonalExcel(true)}
+                                            disabled={Boolean(exportingExcelKey)}
+                                            title={`Descargar lista Excel Vintage de ${user?.username || 'David'}`}
+                                            className={`w-full bg-amber-500/15 hover:bg-amber-500 text-amber-300 hover:text-black border border-amber-500/30 px-3 py-2.5 rounded-2xl text-[9px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${exportingExcelKey ? 'opacity-50 cursor-wait' : ''}`}
+                                        >
+                                            {exportingExcelKey === `vintage-${user?.id ?? 2}` ? (
+                                                <RefreshCw className="h-3 w-3 animate-spin" />
+                                            ) : (
+                                                <Download className="h-3 w-3" />
+                                            )}
+                                            <span>Excel Vintage</span>
+                                        </button>
+                                    </div>
+                                )}
                                 <button
                                     onClick={handleSyncExcelWithTelemetry}
                                     disabled={syncingExcel}
                                     className={`w-full bg-green-500/10 hover:bg-green-500 text-green-400 hover:text-white border border-green-500/20 px-4 py-2.5 rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center justify-center gap-2 shadow-lg shadow-green-500/0 hover:shadow-green-500/20 cursor-pointer ${syncingExcel ? 'opacity-50 cursor-not-allowed' : ''}`}
                                 >
                                     <RefreshCw className={`h-3 w-3 ${syncingExcel ? 'animate-spin' : ''}`} />
-                                    {syncingExcel ? 'Sincronizando...' : '📊 Sincronizar Excel'}
+                                    {syncingExcel ? 'Sincronizando...' : '📊 Sincronizar Excel Servidor'}
                                 </button>
                             </div>
                         </div>

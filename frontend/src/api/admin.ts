@@ -153,6 +153,39 @@ const triggerBlobDownload = (blob: Blob, filename: string): void => {
     }
 };
 
+const sanitizeExportSlug = (raw?: string, fallback: string = 'Coleccion'): string => {
+    const cleaned = (raw || '').trim().replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+    return cleaned || fallback;
+};
+
+const formatExportDateTag = (): string => {
+    const now = new Date();
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const dd = String(now.getDate()).padStart(2, '0');
+    return `${yyyy}${mm}${dd}`;
+};
+
+const resolveDownloadFilename = (headers: Record<string, unknown> | undefined, fallbackFilename: string): string => {
+    const rawDisposition = headers?.['content-disposition'] ?? headers?.['Content-Disposition'];
+    if (typeof rawDisposition === 'string' && rawDisposition.trim().length > 0) {
+        const utf8Match = rawDisposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+        if (utf8Match?.[1]) {
+            try {
+                const decoded = decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, ''));
+                if (decoded) return decoded;
+            } catch {
+                // fallback to standard filename match
+            }
+        }
+        const plainMatch = rawDisposition.match(/filename\s*=\s*"?([^";]+)"?/i);
+        if (plainMatch?.[1]?.trim()) {
+            return plainMatch[1].trim();
+        }
+    }
+    return fallbackFilename;
+};
+
 export const updateUserPublicShowcase = async (userId: number, isPublic: boolean): Promise<{ status: string; is_public_showcase: boolean }> => {
     const response = await adminAxios.post(`/users/${userId}/public-showcase`, null, {
         params: { is_public: isPublic }
@@ -204,26 +237,37 @@ export const downloadImagesZip = async (): Promise<void> => {
     triggerBlobDownload(new Blob([response.data], { type: 'application/zip' }), 'motu_images.zip');
 };
 
-export const exportCollectionExcel = async (userId: number = 2): Promise<void> => {
+const EXCEL_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+export const exportCollectionExcel = async (userId: number = 2, username?: string): Promise<string> => {
     const response = await adminAxios.get(`/guardian/export/excel?user_id=${userId}`, {
         responseType: 'blob'
     });
-    triggerBlobDownload(new Blob([response.data]), `Coleccion_Export_${new Date().getTime()}.xlsx`);
+    const fallbackName = `Coleccion_${sanitizeExportSlug(username, `user_${userId}`)}_${formatExportDateTag()}.xlsx`;
+    const filename = resolveDownloadFilename(response.headers as Record<string, unknown>, fallbackName);
+    triggerBlobDownload(new Blob([response.data], { type: EXCEL_MIME_TYPE }), filename);
+    return filename;
 };
 
-export const exportCollectionExcelVintage = async (userId: number = 2): Promise<void> => {
+export const exportCollectionExcelVintage = async (userId: number = 2, username?: string): Promise<string> => {
     const response = await adminAxios.get(`/guardian/export/excel/vintage?user_id=${userId}`, {
         responseType: 'blob'
     });
-    triggerBlobDownload(new Blob([response.data]), `Coleccion_Vintage_Export_${new Date().getTime()}.xlsx`);
+    const fallbackName = `Coleccion_Vintage_${sanitizeExportSlug(username, `user_${userId}`)}_${formatExportDateTag()}.xlsx`;
+    const filename = resolveDownloadFilename(response.headers as Record<string, unknown>, fallbackName);
+    triggerBlobDownload(new Blob([response.data], { type: EXCEL_MIME_TYPE }), filename);
+    return filename;
 };
 
 
-export const exportCollectionSqlite = async (userId: number = 2): Promise<void> => {
+export const exportCollectionSqlite = async (userId: number = 2, username?: string): Promise<string> => {
     const response = await adminAxios.get(`/guardian/export/sqlite?user_id=${userId}`, {
         responseType: 'blob'
     });
-    triggerBlobDownload(new Blob([response.data]), `Eternia_Vault_${new Date().getTime()}.db`);
+    const fallbackName = `Eternia_Vault_${sanitizeExportSlug(username, `user_${userId}`)}_${formatExportDateTag()}.db`;
+    const filename = resolveDownloadFilename(response.headers as Record<string, unknown>, fallbackName);
+    triggerBlobDownload(new Blob([response.data], { type: 'application/x-sqlite3' }), filename);
+    return filename;
 };
 
 export const getPublicShowcase = async (username: string): Promise<any> => {

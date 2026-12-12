@@ -1,5 +1,5 @@
 import { motion } from 'framer-motion';
-import { Users, Swords, Shield, ChevronDown, Target, Repeat, FileSpreadsheet, Database, ShieldAlert, Trash2, CheckCircle2, Activity } from 'lucide-react';
+import { Users, Swords, Shield, ChevronDown, Target, Repeat, FileSpreadsheet, Database, ShieldAlert, Trash2, CheckCircle2, Activity, RefreshCw } from 'lucide-react';
 import type { Hero, Device } from '../../api/admin';
 import DevicesCard from './DevicesCard';
 
@@ -8,8 +8,10 @@ interface UsersTabProps {
     onAddUserClick: () => void;
     onIdentityChange?: (targetId: number) => void;
     handleUpdateRole: (userId: number, newRole: string) => void;
-    handleExportExcelAdmin: (userId: number) => void;
-    handleExportSqliteAdmin: (userId: number) => void;
+    handleExportExcelAdmin: (userId: number, username?: string) => void;
+    handleExportExcelVintageAdmin?: (userId: number, username?: string) => void;
+    handleExportSqliteAdmin: (userId: number, username?: string) => void;
+    exportingExcelKey?: string | null;
     handlePasswordReset: (heroId: number) => void;
     handleDeleteHero: (heroId: number, username: string) => void;
     devices?: Device[];
@@ -26,7 +28,9 @@ export default function UsersTab({
     onIdentityChange,
     handleUpdateRole,
     handleExportExcelAdmin,
+    handleExportExcelVintageAdmin,
     handleExportSqliteAdmin,
+    exportingExcelKey,
     handlePasswordReset,
     handleDeleteHero,
     devices = [],
@@ -129,16 +133,43 @@ export default function UsersTab({
                                                 <Repeat className="h-3.5 w-3.5" />
                                             </button>
                                             <button
-                                                onClick={() => handleExportExcelAdmin(hero.id)}
-                                                title="Bajar Excel"
-                                                className="h-7 w-7 rounded-lg bg-green-500/10 text-green-400 hover:bg-green-500 hover:text-white border border-green-500/20 flex items-center justify-center transition-all"
+                                                onClick={() => handleExportExcelAdmin(hero.id, hero.username)}
+                                                disabled={Boolean(exportingExcelKey)}
+                                                title={`Bajar Excel Nueva Eternia de ${hero.username}`}
+                                                aria-label={`Bajar Excel Nueva Eternia de ${hero.username}`}
+                                                className="h-7 w-7 rounded-lg bg-green-500/10 text-green-400 hover:bg-green-500 hover:text-white border border-green-500/20 flex items-center justify-center transition-all disabled:opacity-50 cursor-pointer"
                                             >
-                                                <FileSpreadsheet className="h-3.5 w-3.5" />
+                                                {exportingExcelKey === `modern-${hero.id}` ? (
+                                                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                                                ) : (
+                                                    <FileSpreadsheet className="h-3.5 w-3.5" />
+                                                )}
                                             </button>
+                                            {handleExportExcelVintageAdmin && (
+                                                <button
+                                                    onClick={() => handleExportExcelVintageAdmin(hero.id, hero.username)}
+                                                    disabled={Boolean(exportingExcelKey)}
+                                                    title={`Bajar Excel Vintage de ${hero.username}`}
+                                                    aria-label={`Bajar Excel Vintage de ${hero.username}`}
+                                                    className="relative h-7 w-7 rounded-lg bg-amber-500/10 text-amber-400 hover:bg-amber-500 hover:text-black border border-amber-500/25 flex items-center justify-center transition-all disabled:opacity-50 cursor-pointer"
+                                                >
+                                                    {exportingExcelKey === `vintage-${hero.id}` ? (
+                                                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                                                    ) : (
+                                                        <>
+                                                            <FileSpreadsheet className="h-3.5 w-3.5" />
+                                                            <span className="absolute -bottom-0.5 -right-0.5 px-0.5 rounded bg-black/80 text-[7px] font-black leading-none text-amber-300 border border-amber-500/30">
+                                                                V
+                                                            </span>
+                                                        </>
+                                                    )}
+                                                </button>
+                                            )}
                                             <button
-                                                onClick={() => handleExportSqliteAdmin(hero.id)}
-                                                title="Bajar SQLite"
-                                                className="h-7 w-7 rounded-lg bg-indigo-500/10 text-indigo-400 hover:bg-indigo-500 hover:text-white border border-indigo-500/20 flex items-center justify-center transition-all"
+                                                onClick={() => handleExportSqliteAdmin(hero.id, hero.username)}
+                                                title={`Bajar SQLite de ${hero.username}`}
+                                                aria-label={`Bajar SQLite de ${hero.username}`}
+                                                className="h-7 w-7 rounded-lg bg-indigo-500/10 text-indigo-400 hover:bg-indigo-500 hover:text-white border border-indigo-500/20 flex items-center justify-center transition-all cursor-pointer"
                                             >
                                                 <Database className="h-3.5 w-3.5" />
                                             </button>
