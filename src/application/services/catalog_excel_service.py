@@ -56,6 +56,15 @@ EXCEL_COLUMNS: List[str] = [
     "Figure ID",
 ]
 
+PERSONAL_EXCEL_COLUMNS: List[str] = [
+    "Deseado",
+    "Precio Compra (EUR)",
+    "Fecha Compra",
+    "Estado",
+    "Grading",
+    "Notas",
+]
+
 # Canonical ordered Modern tabs: sub_category -> (sheet_name <= 31 chars, Row 1 banner title)
 MODERN_CANONICAL_SHEETS: List[Tuple[str, str, str]] = [
     ("Origins", "Origins_Action_Figures_Checklis", "Origins Action Figures Checklist"),
@@ -274,12 +283,14 @@ class CatalogExcelService:
         user_id: Optional[int] = None,
         username: Optional[str] = None,
         is_vintage: bool = False,
+        include_personal: bool = False,
         reference_excel_path: Optional[str | Path] = None,
     ) -> Path:
         """
         Generates a complete, formatted multi-sheet Excel workbook directly from `db`:
         - Every product in `products` (matching `is_vintage`) appears ONCE in its canonical sub-line sheet.
         - `Adquirido` is `"Sí"` strictly for items owned (`acquired=True`) by the target user, `"No"` otherwise.
+        - When `include_personal=True`, appends per-user Fortaleza columns (`PERSONAL_EXCEL_COLUMNS`).
         """
         out_path = Path(output_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -290,17 +301,16 @@ class CatalogExcelService:
         elif username:
             target_user = db.query(UserModel).filter(UserModel.username == username).first()
 
-        acquired_pids: Set[int] = set()
+        items_by_pid: Dict[int, CollectionItemModel] = {}
         if target_user is not None:
-            acquired_pids = {
-                row[0]
-                for row in db.query(CollectionItemModel.product_id)
-                .filter(
-                    CollectionItemModel.owner_id == target_user.id,
-                    CollectionItemModel.acquired == True,
-                )
+            items_by_pid = {
+                it.product_id: it
+                for it in db.query(CollectionItemModel)
+                .filter(CollectionItemModel.owner_id == target_user.id)
                 .all()
             }
+        acquired_pids: Set[int] = {pid for pid, it in items_by_pid.items() if it.acquired}
+        active_columns = EXCEL_COLUMNS + PERSONAL_EXCEL_COLUMNS if include_personal else EXCEL_COLUMNS
 
         q_prods = db.query(ProductModel)
         if is_vintage:
@@ -414,6 +424,35 @@ class CatalogExcelService:
                 "Currency": curr_cell,
                 "Figure ID": fid_cell,
             }
+            if include_personal:
+                col_item = items_by_pid.get(prod.id)
+                is_owned = bool(col_item and col_item.acquired)
+                is_wished = bool(col_item and not col_item.acquired)
+                purchase_val: Any = (
+                    round(float(col_item.purchase_price), 2)
+                    if (col_item is not None and col_item.purchase_price is not None and float(col_item.purchase_price) > 0)
+                    else ""
+                )
+                fecha_val = (
+                    col_item.acquired_at.strftime("%Y-%m-%d")
+                    if (is_owned and col_item and col_item.acquired_at)
+                    else ""
+                )
+                estado_val = (col_item.condition or "MOC").strip() if (is_owned and col_item) else ""
+                grading_val: Any = (
+                    round(float(col_item.grading), 1)
+                    if (is_owned and col_item and col_item.grading is not None)
+                    else (10.0 if is_owned else "")
+                )
+                notas_val = (col_item.notes or "").strip() if (col_item is not None and col_item.notes) else ""
+                row_dict.update({
+                    "Deseado": "Sí" if is_wished else "No",
+                    "Precio Compra (EUR)": purchase_val,
+                    "Fecha Compra": fecha_val,
+                    "Estado": estado_val,
+                    "Grading": grading_val,
+                    "Notas": notas_val,
+                })
             sort_order = int(t_meta.get("order") or (100_000 + prod.id))
             rows_by_sub[canon_sub].append((sort_order, row_dict))
 
@@ -432,20 +471,20 @@ class CatalogExcelService:
                 ordered_rows = [
                     r for _, r in sorted(rows_by_sub.get(sub_cat, []), key=lambda item: (item[0], str(item[1]["Name"])))
                 ]
-                df = pd.DataFrame(ordered_rows, columns=EXCEL_COLUMNS) if ordered_rows else pd.DataFrame(columns=EXCEL_COLUMNS)
+                df = pd.DataFrame(ordered_rows, columns=active_columns) if ordered_rows else pd.DataFrame(columns=active_columns)
 
                 ws = wb.add_worksheet(sheet_name)
                 writer.sheets[sheet_name] = ws
-                ws.merge_range(0, 0, 0, len(EXCEL_COLUMNS) - 1, banner_title, title_fmt)
+                ws.merge_range(0, 0, 0, len(active_columns) - 1, banner_title, title_fmt)
                 df.to_excel(writer, sheet_name=sheet_name, startrow=1, startcol=0, index=False)
 
                 df_rows = len(ordered_rows)
                 if df_rows == 0:
                     continue
 
-                adq_col = EXCEL_COLUMNS.index("Adquirido")
-                upc_col = EXCEL_COLUMNS.index("UPC")
-                img_col = EXCEL_COLUMNS.index("Imagen")
+                adq_col = active_columns.index("Adquirido")
+                upc_col = active_columns.index("UPC")
+                img_col = active_columns.index("Imagen")
                 data_start = 2
                 data_end = 1 + df_rows
 

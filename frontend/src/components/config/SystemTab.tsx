@@ -51,6 +51,8 @@ interface SystemTabProps {
     syncingExcel: boolean;
     handleSyncExcel: () => void;
     exportingExcelKey?: string | null;
+    includePersonalExcel?: boolean;
+    setIncludePersonalExcel?: (v: boolean) => void;
     handleDownloadPersonalExcel?: (isVintage?: boolean) => void;
     runningMaintenance: boolean;
     handleRunMaintenance: () => void;
@@ -83,6 +85,8 @@ export default function SystemTab({
     syncingExcel,
     handleSyncExcel,
     exportingExcelKey,
+    includePersonalExcel,
+    setIncludePersonalExcel,
     handleDownloadPersonalExcel,
     runningMaintenance,
     handleRunMaintenance,
@@ -1040,35 +1044,53 @@ export default function SystemTab({
                             </div>
                             <div className="pt-4 space-y-2">
                                 {handleDownloadPersonalExcel && (
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                        <button
-                                            type="button"
-                                            onClick={() => handleDownloadPersonalExcel(false)}
-                                            disabled={Boolean(exportingExcelKey)}
-                                            title={`Descargar lista Excel Nueva Eternia de ${user?.username || 'David'}`}
-                                            className={`w-full bg-emerald-500/15 hover:bg-emerald-500 text-emerald-300 hover:text-white border border-emerald-500/30 px-3 py-2.5 rounded-2xl text-[9px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${exportingExcelKey ? 'opacity-50 cursor-wait' : ''}`}
-                                        >
-                                            {exportingExcelKey === `modern-${user?.id ?? 2}` ? (
-                                                <RefreshCw className="h-3 w-3 animate-spin" />
-                                            ) : (
-                                                <Download className="h-3 w-3" />
-                                            )}
-                                            <span>Excel Nueva Eternia</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => handleDownloadPersonalExcel(true)}
-                                            disabled={Boolean(exportingExcelKey)}
-                                            title={`Descargar lista Excel Vintage de ${user?.username || 'David'}`}
-                                            className={`w-full bg-amber-500/15 hover:bg-amber-500 text-amber-300 hover:text-black border border-amber-500/30 px-3 py-2.5 rounded-2xl text-[9px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${exportingExcelKey ? 'opacity-50 cursor-wait' : ''}`}
-                                        >
-                                            {exportingExcelKey === `vintage-${user?.id ?? 2}` ? (
-                                                <RefreshCw className="h-3 w-3 animate-spin" />
-                                            ) : (
-                                                <Download className="h-3 w-3" />
-                                            )}
-                                            <span>Excel Vintage</span>
-                                        </button>
+                                    <div className="space-y-2">
+                                        {setIncludePersonalExcel && (
+                                            <label
+                                                className="flex items-start gap-2 px-3 py-2 rounded-xl bg-white/[0.03] border border-white/10 hover:border-white/20 text-[10px] text-white/75 hover:text-white cursor-pointer select-none transition-colors"
+                                                title="Añade columnas de tu Fortaleza (Deseado, Precio Compra (EUR), Fecha Compra, Estado, Grading y Notas) al Excel descargado"
+                                            >
+                                                <input
+                                                    type="checkbox"
+                                                    checked={Boolean(includePersonalExcel)}
+                                                    onChange={(e) => setIncludePersonalExcel(e.target.checked)}
+                                                    className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-white/20 bg-black/40 accent-brand-primary cursor-pointer"
+                                                />
+                                                <span className="leading-snug">
+                                                    Incluir columnas personales (precio y fecha de compra, estado, grading, notas)
+                                                </span>
+                                            </label>
+                                        )}
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={() => handleDownloadPersonalExcel(false)}
+                                                disabled={Boolean(exportingExcelKey)}
+                                                title={`Descargar lista Excel Nueva Eternia de ${user?.username || 'David'}`}
+                                                className={`w-full bg-emerald-500/15 hover:bg-emerald-500 text-emerald-300 hover:text-white border border-emerald-500/30 px-3 py-2.5 rounded-2xl text-[9px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${exportingExcelKey ? 'opacity-50 cursor-wait' : ''}`}
+                                            >
+                                                {exportingExcelKey === `modern-${user?.id ?? 2}` ? (
+                                                    <RefreshCw className="h-3 w-3 animate-spin" />
+                                                ) : (
+                                                    <Download className="h-3 w-3" />
+                                                )}
+                                                <span>Excel Nueva Eternia</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => handleDownloadPersonalExcel(true)}
+                                                disabled={Boolean(exportingExcelKey)}
+                                                title={`Descargar lista Excel Vintage de ${user?.username || 'David'}`}
+                                                className={`w-full bg-amber-500/15 hover:bg-amber-500 text-amber-300 hover:text-black border border-amber-500/30 px-3 py-2.5 rounded-2xl text-[9px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${exportingExcelKey ? 'opacity-50 cursor-wait' : ''}`}
+                                            >
+                                                {exportingExcelKey === `vintage-${user?.id ?? 2}` ? (
+                                                    <RefreshCw className="h-3 w-3 animate-spin" />
+                                                ) : (
+                                                    <Download className="h-3 w-3" />
+                                                )}
+                                                <span>Excel Vintage</span>
+                                            </button>
+                                        </div>
                                     </div>
                                 )}
                                 <button

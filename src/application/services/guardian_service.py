@@ -104,7 +104,7 @@ class GuardianService:
             return False
 
     @staticmethod
-    def export_collection_to_excel(db: Session, user_id: int) -> str:
+    def export_collection_to_excel(db: Session, user_id: int, include_personal: bool = False) -> str:
         """
         Generates a fresh, canonical, duplicate-free Excel export of the user's Modern collection
         directly from Supabase (`ProductModel` + user's `CollectionItemModel`).
@@ -121,7 +121,8 @@ class GuardianService:
 
         temp_dir = Path("data/temp_exports")
         temp_dir.mkdir(parents=True, exist_ok=True)
-        export_filename = f"Coleccion_{safe_username}_{datetime.now().strftime('%Y%m%d')}.xlsx"
+        personal_tag = "_Personal" if include_personal else ""
+        export_filename = f"Coleccion_{safe_username}{personal_tag}_{datetime.now().strftime('%Y%m%d')}.xlsx"
         export_path = temp_dir / export_filename
 
         CatalogExcelService.export_excel_from_db(
@@ -129,6 +130,7 @@ class GuardianService:
             export_path,
             user_id=user.id if user else user_id,
             is_vintage=False,
+            include_personal=include_personal,
             reference_excel_path=master_excel if master_excel.exists() else None,
         )
 
@@ -136,11 +138,13 @@ class GuardianService:
         return str(export_path)
 
     @staticmethod
-    def export_vintage_collection_to_excel(db: Session, user_id: int) -> str:
+    def export_vintage_collection_to_excel(db: Session, user_id: int, include_personal: bool = False) -> str:
         """
         Generates a fresh, canonical, duplicate-free Excel export of the user's Vintage collection
         directly from Supabase (`ProductModel` + user's `CollectionItemModel`).
-        Works even when `lista_vintage.xlsx` is not present on local disk.
+        The Vintage catalog is closed (no AF411 re-scrape is required); possessions (`Adquirido`)
+        and optional personal columns are materialized live from Supabase even when
+        `lista_vintage.xlsx` is not present on local disk.
         """
         from src.application.services.catalog_excel_service import CatalogExcelService
         from src.domain.models import UserModel
@@ -154,7 +158,8 @@ class GuardianService:
 
         temp_dir = Path("data/temp_exports")
         temp_dir.mkdir(parents=True, exist_ok=True)
-        export_filename = f"Coleccion_Vintage_{safe_username}_{datetime.now().strftime('%Y%m%d')}.xlsx"
+        personal_tag = "_Personal" if include_personal else ""
+        export_filename = f"Coleccion_Vintage_{safe_username}{personal_tag}_{datetime.now().strftime('%Y%m%d')}.xlsx"
         export_path = temp_dir / export_filename
 
         CatalogExcelService.export_excel_from_db(
@@ -162,6 +167,7 @@ class GuardianService:
             export_path,
             user_id=user.id if user else user_id,
             is_vintage=True,
+            include_personal=include_personal,
             reference_excel_path=master_excel if master_excel.exists() else None,
         )
 

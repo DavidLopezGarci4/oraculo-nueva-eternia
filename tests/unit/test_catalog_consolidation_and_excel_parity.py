@@ -16,7 +16,11 @@ from src.application.services.catalog_consolidation_service import (
     merge_products_atomic,
     resolve_canonical_af411_id,
 )
-from src.application.services.catalog_excel_service import CatalogExcelService
+from src.application.services.catalog_excel_service import (
+    EXCEL_COLUMNS,
+    PERSONAL_EXCEL_COLUMNS,
+    CatalogExcelService,
+)
 from src.application.services.excel_manager import ExcelManager
 from src.application.services.guardian_service import GuardianService
 from src.domain.models import (
@@ -714,10 +718,10 @@ def test_guardian_excel_export_endpoints_per_user_fortaleza_and_config_isolation
     orig_modern = GuardianService.export_collection_to_excel
     orig_vintage = GuardianService.export_vintage_collection_to_excel
 
-    def _count_owned_in_xlsx_bytes(raw_bytes: bytes) -> tuple[int, set[str]]:
+    def _read_xlsx_rows(raw_bytes: bytes) -> tuple[list[str], list[dict[str, object]]]:
         wb = load_workbook(io.BytesIO(raw_bytes))
-        owned_fids: set[str] = set()
-        total = 0
+        all_headers: list[str] = []
+        parsed_rows: list[dict[str, object]] = []
         for sname in wb.sheetnames:
             ws = wb[sname]
             rows = list(ws.iter_rows(values_only=True))
@@ -728,15 +732,23 @@ def test_guardian_excel_export_endpoints_per_user_fortaleza_and_config_isolation
             if header_idx is None:
                 continue
             headers = [str(c or "").strip() for c in rows[header_idx]]
-            i_acq = headers.index("Adquirido")
-            i_fid = headers.index("Figure ID")
+            if not all_headers:
+                all_headers = headers
             for r in rows[header_idx + 1 :]:
                 if not r or not any(r):
                     continue
-                total += 1
-                if str(r[i_acq] or "").strip() == "Sí":
-                    owned_fids.add(str(r[i_fid] or "").strip())
-        return total, owned_fids
+                parsed_rows.append(dict(zip(headers, r)))
+        wb.close()
+        return all_headers, parsed_rows
+
+    def _count_owned_in_xlsx_bytes(raw_bytes: bytes) -> tuple[int, set[str]]:
+        _, rows = _read_xlsx_rows(raw_bytes)
+        owned_fids: set[str] = {
+            str(r.get("Figure ID") or "").strip()
+            for r in rows
+            if str(r.get("Adquirido") or "").strip() == "Sí"
+        }
+        return len(rows), owned_fids
 
     # 1. Unauthenticated download is blocked (401)
     unauth = client.get("/api/guardian/export/excel")
@@ -769,58 +781,239 @@ def test_guardian_excel_export_endpoints_per_user_fortaleza_and_config_isolation
             sub_category="Masters of the Universe Vintage",
             is_vintage=True,
         )
-        db.add_all([mod_a, mod_b, vint_b])
+        vint_unowned = ProductModel(
+            name="Panthor Vintage",
+            figure_id="92002",
+            sub_category="Masters of the Universe Vintage",
+            is_vintage=True,
+        )
+        db.add_all([mod_a, mod_b, vint_b, vint_unowned])
         db.flush()
         db.add_all([
-            CollectionItemModel(product_id=mod_a.id, owner_id=alpha_id, acquired=True, purchase_price=25.0),
-            CollectionItemModel(product_id=mod_b.id, owner_id=beta_id, acquired=True, purchase_price=30.0),
-            CollectionItemModel(product_id=vint_b.id, owner_id=beta_id, acquired=True, purchase_price=95.0),
+            CollectionItemModel(
+                product_id=mod_a.id,
+                owner_id=alpha_id,
+                acquired=True,
+                purchase_price=25.0,
+                condition="MOC",
+                grading=9.5,
+                notes="Alpha secreto",
+                acquired_at=datetime(2026, 4, 1, 10, 0, 0),
+            ),
+            # HeroBeta wishes mod_a (must NOT leak Alpha's price/notes and must NOT emit acquired_at/condition/grading)
+            CollectionItemModel(
+                product_id=mod_a.id,
+                owner_id=beta_id,
+                acquired=False,
+                purchase_price=0.0,
+                notes="Buscar en oferta",
+                acquired_at=datetime(2026, 6, 1, 10, 0, 0),
+            ),
+            CollectionItemModel(
+                product_id=mod_b.id,
+                owner_id=beta_id,
+                acquired=True,
+                purchase_price=30.0,
+                condition="Loose",
+                grading=8.5,
+                notes="Completo con armadura",
+                acquired_at=datetime(2026, 5, 14, 12, 0, 0),
+            ),
+            CollectionItemModel(
+                product_id=vint_b.id,
+                owner_id=beta_id,
+                acquired=True,
+                purchase_price=95.0,
+                condition="New",
+                grading=9.0,
+                notes="Caja francesa",
+                acquired_at=datetime(2026, 7, 20, 9, 30, 0),
+            ),
         ])
         db.commit()
 
     invalidate_user_auth_cache(alpha_id)
     admin_headers = {"Authorization": f"Bearer {create_access_token(alpha_id, 'admin')}"}
 
-    def _patched_modern(db, uid):
-        out = tmp_path / f"mod_{uid}.xlsx"
+    def _patched_modern(db, uid, include_personal: bool = False):
         user = db.query(UserModel).filter(UserModel.id == uid).first()
         uname = user.username if user else f"user_{uid}"
-        out = tmp_path / f"Coleccion_{uname}_20261212.xlsx"
-        CatalogExcelService.export_excel_from_db(db, out, user_id=uid, is_vintage=False, reference_excel_path=None)
+        ptag = "_Personal" if include_personal else ""
+        out = tmp_path / f"Coleccion_{uname}{ptag}_20261212.xlsx"
+        CatalogExcelService.export_excel_from_db(
+            db,
+            out,
+            user_id=uid,
+            is_vintage=False,
+            include_personal=include_personal,
+            reference_excel_path=None,
+        )
         return str(out)
 
-    def _patched_vintage(db, uid):
+    def _patched_vintage(db, uid, include_personal: bool = False):
         user = db.query(UserModel).filter(UserModel.id == uid).first()
         uname = user.username if user else f"user_{uid}"
-        out = tmp_path / f"Coleccion_Vintage_{uname}_20261212.xlsx"
-        CatalogExcelService.export_excel_from_db(db, out, user_id=uid, is_vintage=True, reference_excel_path=None)
+        ptag = "_Personal" if include_personal else ""
+        out = tmp_path / f"Coleccion_Vintage_{uname}{ptag}_20261212.xlsx"
+        CatalogExcelService.export_excel_from_db(
+            db,
+            out,
+            user_id=uid,
+            is_vintage=True,
+            include_personal=include_personal,
+            reference_excel_path=None,
+        )
         return str(out)
 
     monkeypatch.setattr(GuardianService, "export_collection_to_excel", staticmethod(_patched_modern))
     monkeypatch.setattr(GuardianService, "export_vintage_collection_to_excel", staticmethod(_patched_vintage))
 
     try:
-        # 3. Viewer (HeroBeta) downloading from Fortaleza — even if passing alpha_id, gets strictly THEIR OWN list!
+        # 3. Default export (unchecked) has strictly the 17 canonical AF411 columns
         resp_beta_mod = client.get(f"/api/guardian/export/excel?user_id={alpha_id}", headers=beta_headers)
         assert resp_beta_mod.status_code == 200
         assert "Coleccion_HeroBeta_" in resp_beta_mod.headers.get("content-disposition", "")
+        assert "_Personal_" not in resp_beta_mod.headers.get("content-disposition", "")
+        beta_default_headers, _ = _read_xlsx_rows(resp_beta_mod.content)
+        assert beta_default_headers == EXCEL_COLUMNS
         _, beta_mod_owned = _count_owned_in_xlsx_bytes(resp_beta_mod.content)
         assert beta_mod_owned == {"91002"}
 
         resp_beta_vint = client.get("/api/guardian/export/excel/vintage", headers=beta_headers)
         assert resp_beta_vint.status_code == 200
         assert "Coleccion_Vintage_HeroBeta_" in resp_beta_vint.headers.get("content-disposition", "")
+        beta_vint_headers, _ = _read_xlsx_rows(resp_beta_vint.content)
+        assert beta_vint_headers == EXCEL_COLUMNS
         _, beta_vint_owned = _count_owned_in_xlsx_bytes(resp_beta_vint.content)
         assert beta_vint_owned == {"92001"}
 
-        # 4. Admin downloading HeroAlpha's list from Configuración gets HeroAlpha's exact list
+        # 4. Enriched export (?include_personal=true) appends PERSONAL_EXCEL_COLUMNS with strict per-user scoping
+        resp_beta_mod_pers = client.get(
+            f"/api/guardian/export/excel?user_id={alpha_id}&include_personal=true",
+            headers=beta_headers,
+        )
+        assert resp_beta_mod_pers.status_code == 200
+        assert "Coleccion_HeroBeta_Personal_" in resp_beta_mod_pers.headers.get("content-disposition", "")
+        mod_pers_headers, mod_pers_rows = _read_xlsx_rows(resp_beta_mod_pers.content)
+        assert mod_pers_headers == EXCEL_COLUMNS + PERSONAL_EXCEL_COLUMNS
+        by_fid_mod = {str(r["Figure ID"]): r for r in mod_pers_rows}
+        # Owned item (91002)
+        assert by_fid_mod["91002"]["Adquirido"] == "Sí"
+        assert by_fid_mod["91002"]["Deseado"] == "No"
+        assert float(by_fid_mod["91002"]["Precio Compra (EUR)"]) == 30.0
+        assert by_fid_mod["91002"]["Fecha Compra"] == "2026-05-14"
+        assert by_fid_mod["91002"]["Estado"] == "Loose"
+        assert float(by_fid_mod["91002"]["Grading"]) == 8.5
+        assert by_fid_mod["91002"]["Notas"] == "Completo con armadura"
+        # Wishlist item (91001) — does not leak Alpha's data and leaves purchase date/condition/grading empty
+        assert by_fid_mod["91001"]["Adquirido"] == "No"
+        assert by_fid_mod["91001"]["Deseado"] == "Sí"
+        assert by_fid_mod["91001"]["Precio Compra (EUR)"] in (None, "")
+        assert by_fid_mod["91001"]["Fecha Compra"] in (None, "")
+        assert by_fid_mod["91001"]["Estado"] in (None, "")
+        assert by_fid_mod["91001"]["Grading"] in (None, "")
+        assert by_fid_mod["91001"]["Notas"] == "Buscar en oferta"
+
+        resp_beta_vint_pers = client.get(
+            "/api/guardian/export/excel/vintage?include_personal=true",
+            headers=beta_headers,
+        )
+        assert resp_beta_vint_pers.status_code == 200
+        assert "Coleccion_Vintage_HeroBeta_Personal_" in resp_beta_vint_pers.headers.get("content-disposition", "")
+        vint_pers_headers, vint_pers_rows = _read_xlsx_rows(resp_beta_vint_pers.content)
+        assert vint_pers_headers == EXCEL_COLUMNS + PERSONAL_EXCEL_COLUMNS
+        by_fid_vint = {str(r["Figure ID"]): r for r in vint_pers_rows}
+        assert by_fid_vint["92001"]["Adquirido"] == "Sí"
+        assert float(by_fid_vint["92001"]["Precio Compra (EUR)"]) == 95.0
+        assert by_fid_vint["92001"]["Fecha Compra"] == "2026-07-20"
+        assert by_fid_vint["92001"]["Estado"] == "New"
+        assert float(by_fid_vint["92001"]["Grading"]) == 9.0
+        assert by_fid_vint["92001"]["Notas"] == "Caja francesa"
+        # Unowned vintage item (92002)
+        assert by_fid_vint["92002"]["Adquirido"] == "No"
+        assert by_fid_vint["92002"]["Deseado"] == "No"
+        assert by_fid_vint["92002"]["Precio Compra (EUR)"] in (None, "")
+        assert by_fid_vint["92002"]["Fecha Compra"] in (None, "")
+        assert by_fid_vint["92002"]["Estado"] in (None, "")
+        assert by_fid_vint["92002"]["Grading"] in (None, "")
+        assert by_fid_vint["92002"]["Notas"] in (None, "")
+
+        # 5. Admin downloading HeroAlpha's list from Configuración gets HeroAlpha's exact list
         resp_admin_alpha = client.get(f"/api/guardian/export/excel?user_id={alpha_id}", headers=admin_headers)
         assert resp_admin_alpha.status_code == 200
         assert "Coleccion_HeroAlpha_" in resp_admin_alpha.headers.get("content-disposition", "")
         _, alpha_mod_owned = _count_owned_in_xlsx_bytes(resp_admin_alpha.content)
         assert alpha_mod_owned == {"91001"}
+
+        resp_admin_beta_pers = client.get(
+            f"/api/guardian/export/excel/vintage?user_id={beta_id}&include_personal=true",
+            headers=admin_headers,
+        )
+        assert resp_admin_beta_pers.status_code == 200
+        assert "Coleccion_Vintage_HeroBeta_Personal_" in resp_admin_beta_pers.headers.get("content-disposition", "")
+        _, admin_beta_rows = _read_xlsx_rows(resp_admin_beta_pers.content)
+        assert next(r for r in admin_beta_rows if str(r["Figure ID"]) == "92001")["Notas"] == "Caja francesa"
     finally:
         monkeypatch.setattr(GuardianService, "export_collection_to_excel", orig_modern)
         monkeypatch.setattr(GuardianService, "export_vintage_collection_to_excel", orig_vintage)
+
+
+def test_excel_sync_endpoint_materializes_modern_and_vintage_from_db(client, monkeypatch, tmp_path):
+    import src.interfaces.api.routers.vault as vault_router_mod
+    from src.interfaces.api.deps import create_access_token
+
+    # Redirect vault router's project_root to isolated tmp_path so data/MOTU in the repo stays untouched
+    fake_vault_file = tmp_path / "src" / "interfaces" / "api" / "routers" / "vault.py"
+    fake_vault_file.parent.mkdir(parents=True, exist_ok=True)
+    fake_vault_file.write_text("# test anchor", encoding="utf-8")
+    monkeypatch.setattr(vault_router_mod, "__file__", str(fake_vault_file))
+
+    with vault_router_mod.SessionCloud() as db:
+        hero = db.query(UserModel).filter(UserModel.username == "HeroBeta").first()
+        admin = db.query(UserModel).filter(UserModel.username == "HeroAlpha").first()
+        assert hero is not None and admin is not None
+        hero_id = hero.id
+        admin_id = admin.id
+
+    viewer_headers = {"Authorization": f"Bearer {create_access_token(hero_id, 'viewer')}"}
+    admin_headers = {"Authorization": f"Bearer {create_access_token(admin_id, 'admin')}"}
+
+    # Viewer cannot invoke server Excel Bridge sync
+    forbidden = client.post(f"/api/excel/sync?user_id={hero_id}", headers=viewer_headers)
+    assert forbidden.status_code == 403
+
+    # Admin sync without is_vintage materializes BOTH Modern & Vintage 17-column files from DB
+    resp = client.post(f"/api/excel/sync?user_id={hero_id}", headers=admin_headers)
+    assert resp.status_code == 200, resp.text
+    assert "Nueva Eternia + Vintage" in resp.json()["message"]
+
+    motu_dir = tmp_path / "data" / "MOTU"
+    modern_xlsx = motu_dir / "lista_MOTU_HeroBeta.xlsx"
+    vintage_xlsx = motu_dir / "lista_vintage_HeroBeta.xlsx"
+    assert modern_xlsx.exists()
+    assert vintage_xlsx.exists()
+
+    wb_m = openpyxl.load_workbook(modern_xlsx)
+    try:
+        ws_m = wb_m["Origins_Action_Figures_Checklis"]
+        headers_m = [ws_m.cell(2, c).value for c in range(1, ws_m.max_column + 1)]
+        assert headers_m == EXCEL_COLUMNS
+    finally:
+        wb_m.close()
+
+    wb_v = openpyxl.load_workbook(vintage_xlsx)
+    try:
+        ws_v = wb_v["Masters_of_the_Universe_Vintage"]
+        headers_v = [ws_v.cell(2, c).value for c in range(1, ws_v.max_column + 1)]
+        assert headers_v == EXCEL_COLUMNS
+        rows_v = {
+            str(ws_v.cell(r, 17).value): ws_v.cell(r, 1).value
+            for r in range(3, ws_v.max_row + 1)
+            if ws_v.cell(r, 2).value
+        }
+        assert rows_v.get("92001") == "Sí"
+        assert rows_v.get("92002") == "No"
+    finally:
+        wb_v.close()
 
 

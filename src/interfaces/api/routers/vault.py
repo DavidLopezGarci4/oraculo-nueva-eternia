@@ -3,6 +3,7 @@ import os
 import io
 import zipfile
 from pathlib import Path
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
@@ -78,7 +79,7 @@ def api_stage_vault(user_id: int = 2, filename: str = None):
 
 
 @router.post("/api/excel/sync", response_model=StatusMessageOutput)
-def api_sync_excel(user_id: int = 2, is_vintage: bool = False):
+def api_sync_excel(user_id: int = 2, is_vintage: Optional[bool] = None):
     import re
     from src.application.services.excel_manager import ExcelManager
     from src.domain.models import UserModel
@@ -95,20 +96,26 @@ def api_sync_excel(user_id: int = 2, is_vintage: bool = False):
     motu_dir = (project_root / "data" / "MOTU").resolve()
     motu_dir.mkdir(parents=True, exist_ok=True)
 
-    if is_master_owner:
-        excel_path = motu_dir / ("lista_vintage.xlsx" if is_vintage else "lista_MOTU.xlsx")
-    else:
-        safe_username = re.sub(r"[^A-Za-z0-9_-]", "_", username)[:48] or f"user_{user_id}"
-        prefix = "lista_vintage" if is_vintage else "lista_MOTU"
-        excel_path = (motu_dir / f"{prefix}_{safe_username}.xlsx").resolve()
-        if not excel_path.is_relative_to(motu_dir):
-            raise HTTPException(status_code=400, detail="Nombre de usuario inválido")
+    eras = [is_vintage] if is_vintage is not None else [False, True]
+    safe_username = re.sub(r"[^A-Za-z0-9_-]", "_", username)[:48] or f"user_{user_id}"
 
-    manager = ExcelManager(str(excel_path))
-    success = manager.sync_acquisitions_from_db(user_id, is_vintage=is_vintage, create_backup=False)
+    all_ok = True
+    for era in eras:
+        if is_master_owner:
+            excel_path = motu_dir / ("lista_vintage.xlsx" if era else "lista_MOTU.xlsx")
+        else:
+            prefix = "lista_vintage" if era else "lista_MOTU"
+            excel_path = (motu_dir / f"{prefix}_{safe_username}.xlsx").resolve()
+            if not excel_path.is_relative_to(motu_dir):
+                raise HTTPException(status_code=400, detail="Nombre de usuario inválido")
 
-    if success:
-        return {"status": "success", "message": f"Excel Bridge de {username} sincronizado con éxito."}
+        manager = ExcelManager(str(excel_path))
+        if not manager.sync_acquisitions_from_db(user_id, is_vintage=era, create_backup=False):
+            all_ok = False
+
+    if all_ok:
+        scope_label = "Vintage" if is_vintage is True else ("Nueva Eternia" if is_vintage is False else "Nueva Eternia + Vintage")
+        return {"status": "success", "message": f"Excel Bridge ({scope_label}) de {username} sincronizado con éxito."}
     raise HTTPException(
         status_code=500,
         detail="Fallo en la sincronización del Excel. Verifique la ruta y el formato.",

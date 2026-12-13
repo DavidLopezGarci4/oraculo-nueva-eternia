@@ -239,21 +239,33 @@ export const downloadImagesZip = async (): Promise<void> => {
 
 const EXCEL_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
-export const exportCollectionExcel = async (userId: number = 2, username?: string): Promise<string> => {
-    const response = await adminAxios.get(`/guardian/export/excel?user_id=${userId}`, {
+export const exportCollectionExcel = async (
+    userId: number = 2,
+    username?: string,
+    includePersonal: boolean = false
+): Promise<string> => {
+    const personalQuery = includePersonal ? '&include_personal=true' : '';
+    const response = await adminAxios.get(`/guardian/export/excel?user_id=${userId}${personalQuery}`, {
         responseType: 'blob'
     });
-    const fallbackName = `Coleccion_${sanitizeExportSlug(username, `user_${userId}`)}_${formatExportDateTag()}.xlsx`;
+    const personalTag = includePersonal ? '_Personal' : '';
+    const fallbackName = `Coleccion_${sanitizeExportSlug(username, `user_${userId}`)}${personalTag}_${formatExportDateTag()}.xlsx`;
     const filename = resolveDownloadFilename(response.headers as Record<string, unknown>, fallbackName);
     triggerBlobDownload(new Blob([response.data], { type: EXCEL_MIME_TYPE }), filename);
     return filename;
 };
 
-export const exportCollectionExcelVintage = async (userId: number = 2, username?: string): Promise<string> => {
-    const response = await adminAxios.get(`/guardian/export/excel/vintage?user_id=${userId}`, {
+export const exportCollectionExcelVintage = async (
+    userId: number = 2,
+    username?: string,
+    includePersonal: boolean = false
+): Promise<string> => {
+    const personalQuery = includePersonal ? '&include_personal=true' : '';
+    const response = await adminAxios.get(`/guardian/export/excel/vintage?user_id=${userId}${personalQuery}`, {
         responseType: 'blob'
     });
-    const fallbackName = `Coleccion_Vintage_${sanitizeExportSlug(username, `user_${userId}`)}_${formatExportDateTag()}.xlsx`;
+    const personalTag = includePersonal ? '_Personal' : '';
+    const fallbackName = `Coleccion_Vintage_${sanitizeExportSlug(username, `user_${userId}`)}${personalTag}_${formatExportDateTag()}.xlsx`;
     const filename = resolveDownloadFilename(response.headers as Record<string, unknown>, fallbackName);
     triggerBlobDownload(new Blob([response.data], { type: EXCEL_MIME_TYPE }), filename);
     return filename;

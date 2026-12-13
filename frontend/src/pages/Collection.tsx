@@ -100,6 +100,7 @@ const Collection: React.FC<CollectionProps> = ({ searchQuery = "", isVintageOnly
     const activeUsername = user?.username;
     const isAdmin = isUserAdmin(user);
     const [exportingKind, setExportingKind] = useState<'modern' | 'vintage' | 'sqlite' | null>(null);
+    const [includePersonalColumns, setIncludePersonalColumns] = useState<boolean>(false);
     const [exportFeedback, setExportFeedback] = useState<{ ok: boolean; message: string } | null>(null);
 
     const handlePersonalExport = async (kind: 'modern' | 'vintage' | 'sqlite') => {
@@ -109,9 +110,9 @@ const Collection: React.FC<CollectionProps> = ({ searchQuery = "", isVintageOnly
         try {
             let filename = '';
             if (kind === 'modern') {
-                filename = await exportCollectionExcel(activeUserId, activeUsername);
+                filename = await exportCollectionExcel(activeUserId, activeUsername, includePersonalColumns);
             } else if (kind === 'vintage') {
-                filename = await exportCollectionExcelVintage(activeUserId, activeUsername);
+                filename = await exportCollectionExcelVintage(activeUserId, activeUsername, includePersonalColumns);
             } else {
                 filename = await exportCollectionSqlite(activeUserId, activeUsername);
             }
@@ -362,6 +363,21 @@ const Collection: React.FC<CollectionProps> = ({ searchQuery = "", isVintageOnly
                                 <span>SQLite</span>
                             </button>
                         </div>
+
+                        <label
+                            className="inline-flex items-center gap-2 w-fit px-2.5 py-1.5 rounded-xl bg-white/[0.03] border border-white/10 hover:border-white/20 text-[10px] font-semibold text-white/75 hover:text-white cursor-pointer select-none transition-colors"
+                            title="Añade columnas de tu Fortaleza (Deseado, Precio Compra (EUR), Fecha Compra, Estado, Grading y Notas) al Excel descargado"
+                        >
+                            <input
+                                type="checkbox"
+                                checked={includePersonalColumns}
+                                onChange={(e) => setIncludePersonalColumns(e.target.checked)}
+                                className={`h-3.5 w-3.5 rounded border-white/20 bg-black/40 cursor-pointer ${
+                                    isVintageOnly ? 'accent-amber-500' : 'accent-brand-primary'
+                                }`}
+                            />
+                            <span>Incluir columnas personales (precio y fecha de compra, estado, grading, notas)</span>
+                        </label>
 
                         {exportFeedback && (
                             <div

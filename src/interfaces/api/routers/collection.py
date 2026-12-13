@@ -157,13 +157,22 @@ def get_collection(
 
 
 @router.get("/api/guardian/export/excel")
-def export_excel(user_id: int = 1, current_user: UserModel = Depends(get_current_user)):
+def export_excel(
+    user_id: int = 1,
+    include_personal: bool = False,
+    current_user: UserModel = Depends(get_current_user),
+):
     user_id = _scope_user_id(current_user, user_id)
     try:
         from src.application.services.guardian_service import GuardianService
 
         with SessionCloud() as db:
-            file_path = GuardianService.export_collection_to_excel(db, user_id)
+            if include_personal:
+                file_path = GuardianService.export_collection_to_excel(
+                    db, user_id, include_personal=True
+                )
+            else:
+                file_path = GuardianService.export_collection_to_excel(db, user_id)
 
         if not os.path.exists(file_path):
             raise HTTPException(status_code=500, detail="Error al generar el archivo Excel")
@@ -180,13 +189,22 @@ def export_excel(user_id: int = 1, current_user: UserModel = Depends(get_current
 
 
 @router.get("/api/guardian/export/excel/vintage")
-def export_excel_vintage(user_id: int = 1, current_user: UserModel = Depends(get_current_user)):
+def export_excel_vintage(
+    user_id: int = 1,
+    include_personal: bool = False,
+    current_user: UserModel = Depends(get_current_user),
+):
     user_id = _scope_user_id(current_user, user_id)
     try:
         from src.application.services.guardian_service import GuardianService
 
         with SessionCloud() as db:
-            file_path = GuardianService.export_vintage_collection_to_excel(db, user_id)
+            if include_personal:
+                file_path = GuardianService.export_vintage_collection_to_excel(
+                    db, user_id, include_personal=True
+                )
+            else:
+                file_path = GuardianService.export_vintage_collection_to_excel(db, user_id)
 
         if not os.path.exists(file_path):
             raise HTTPException(status_code=500, detail="Error al generar el archivo Excel Vintage")

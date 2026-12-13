@@ -487,6 +487,7 @@ const Config: React.FC<ConfigProps> = ({ user, onUserUpdate, onIdentityChange })
     const storedUserId = parseInt(localStorage.getItem('active_user_id') || '', 10);
     const activeUserId = user?.id ?? (Number.isFinite(storedUserId) && storedUserId > 0 ? storedUserId : 2);
     const [exportingExcelKey, setExportingExcelKey] = useState<string | null>(null);
+    const [includePersonalExcel, setIncludePersonalExcel] = useState<boolean>(false);
 
     useEffect(() => {
         if (user && !isUserAdmin(user) && activeTab !== 'system') {
@@ -858,12 +859,16 @@ const Config: React.FC<ConfigProps> = ({ user, onUserUpdate, onIdentityChange })
         }
     };
 
-    const handleExportExcelAdmin = async (userId: number, username?: string) => {
+    const handleExportExcelAdmin = async (
+        userId: number,
+        username?: string,
+        includePersonal: boolean = includePersonalExcel
+    ) => {
         if (exportingExcelKey) return;
         const resolvedUsername = username || heroes.find((h) => h.id === userId)?.username || (user?.id === userId ? user.username : undefined);
         setExportingExcelKey(`modern-${userId}`);
         try {
-            const filename = await exportCollectionExcel(userId, resolvedUsername);
+            const filename = await exportCollectionExcel(userId, resolvedUsername, includePersonal);
             alert(`📦 Bóveda Digital: Excel Nueva Eternia descargado (${filename}).`);
         } catch (error) {
             console.error('Error exporting excel:', error);
@@ -873,12 +878,16 @@ const Config: React.FC<ConfigProps> = ({ user, onUserUpdate, onIdentityChange })
         }
     };
 
-    const handleExportExcelVintageAdmin = async (userId: number, username?: string) => {
+    const handleExportExcelVintageAdmin = async (
+        userId: number,
+        username?: string,
+        includePersonal: boolean = includePersonalExcel
+    ) => {
         if (exportingExcelKey) return;
         const resolvedUsername = username || heroes.find((h) => h.id === userId)?.username || (user?.id === userId ? user.username : undefined);
         setExportingExcelKey(`vintage-${userId}`);
         try {
-            const filename = await exportCollectionExcelVintage(userId, resolvedUsername);
+            const filename = await exportCollectionExcelVintage(userId, resolvedUsername, includePersonal);
             alert(`📦 Bóveda Digital: Excel Vintage descargado (${filename}).`);
         } catch (error) {
             console.error('Error exporting vintage excel:', error);
@@ -1008,10 +1017,12 @@ const Config: React.FC<ConfigProps> = ({ user, onUserUpdate, onIdentityChange })
                         syncingExcel={syncingExcel}
                         handleSyncExcel={handleSyncExcel}
                         exportingExcelKey={exportingExcelKey}
+                        includePersonalExcel={includePersonalExcel}
+                        setIncludePersonalExcel={setIncludePersonalExcel}
                         handleDownloadPersonalExcel={(isVintage) =>
                             isVintage
-                                ? handleExportExcelVintageAdmin(activeUserId, user?.username)
-                                : handleExportExcelAdmin(activeUserId, user?.username)
+                                ? handleExportExcelVintageAdmin(activeUserId, user?.username, includePersonalExcel)
+                                : handleExportExcelAdmin(activeUserId, user?.username, includePersonalExcel)
                         }
                         runningMaintenance={runningMaintenance}
                         handleRunMaintenance={handleRunMaintenance}
@@ -1086,6 +1097,8 @@ const Config: React.FC<ConfigProps> = ({ user, onUserUpdate, onIdentityChange })
                             handleExportExcelVintageAdmin={handleExportExcelVintageAdmin}
                             handleExportSqliteAdmin={handleExportSqliteAdmin}
                             exportingExcelKey={exportingExcelKey}
+                            includePersonalExcel={includePersonalExcel}
+                            setIncludePersonalExcel={setIncludePersonalExcel}
                             handlePasswordReset={handlePasswordReset}
                             handleDeleteHero={handleDeleteHero}
                             devices={devices}
