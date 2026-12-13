@@ -435,15 +435,37 @@ def _merge_monthly_stats(db: Session, source_id: int, target_id: int) -> int:
             target_stats_map[bucket_key] = s_row
             merged_count += 1
         else:
-            c1 = max(1, int(t_row.offers_count or 1))
-            c2 = max(1, int(s_row.offers_count or 1))
-            tot = c1 + c2
+            c1 = int(t_row.offers_count or 0)
+            c2 = int(s_row.offers_count or 0)
+            if c1 == 0 and c2 > 0:
+                # Reemplazar foto arrastrada (0 ofertas) por la foto observada real
+                t_row.avg_price = s_row.avg_price
+                t_row.median_price = s_row.median_price
+                t_row.p25_price = s_row.p25_price
+                t_row.p75_price = s_row.p75_price
+                t_row.min_price = s_row.min_price
+                t_row.max_price = s_row.max_price
+                t_row.std_dev_price = s_row.std_dev_price
+                t_row.offers_count = c2
+                t_row.updated_at = datetime.now(timezone.utc)
+                db.delete(s_row)
+                merged_count += 1
+                continue
+            elif c2 == 0 and c1 > 0:
+                # Conservar foto observada real sin promediar la foto arrastrada
+                db.delete(s_row)
+                merged_count += 1
+                continue
+
+            eff_c1 = max(1, c1)
+            eff_c2 = max(1, c2)
+            tot = eff_c1 + eff_c2
 
             def _w_avg(v1: Optional[float], v2: Optional[float]) -> float:
                 a = float(v1 or 0.0)
                 b = float(v2 or 0.0)
                 if a > 0 and b > 0:
-                    return round((a * c1 + b * c2) / tot, 4)
+                    return round((a * eff_c1 + b * eff_c2) / tot, 4)
                 return a if a > 0 else b
 
             old_mean_t = float(t_row.avg_price or 0.0)
@@ -454,8 +476,8 @@ def _merge_monthly_stats(db: Session, source_id: int, target_id: int) -> int:
             var1 = float(t_row.std_dev_price or 0.0) ** 2
             var2 = float(s_row.std_dev_price or 0.0) ** 2
             pooled_var = (
-                c1 * (var1 + (old_mean_t - new_mean) ** 2)
-                + c2 * (var2 + (old_mean_s - new_mean) ** 2)
+                eff_c1 * (var1 + (old_mean_t - new_mean) ** 2)
+                + eff_c2 * (var2 + (old_mean_s - new_mean) ** 2)
             ) / max(1, tot)
 
             pos_mins = [float(v) for v in (t_row.min_price, s_row.min_price) if v is not None and float(v) > 0]
@@ -466,7 +488,7 @@ def _merge_monthly_stats(db: Session, source_id: int, target_id: int) -> int:
             t_row.min_price = min(pos_mins) if pos_mins else 0.0
             t_row.max_price = max(float(t_row.max_price or 0.0), float(s_row.max_price or 0.0))
             t_row.std_dev_price = round(math.sqrt(max(0.0, pooled_var)), 4)
-            t_row.offers_count = tot
+            t_row.offers_count = c1 + c2
             t_row.updated_at = datetime.now(timezone.utc)
 
             db.delete(s_row)

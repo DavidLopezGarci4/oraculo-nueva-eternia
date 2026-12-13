@@ -1,5 +1,5 @@
 import React, { useState, lazy, Suspense } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
     X,
     Save,
@@ -22,6 +22,7 @@ import { Sparkles } from 'lucide-react';
 const TradingCardModal = lazy(() => import('./collection/TradingCardModal'));
 import { ProductLoreAccordion } from './lore/ProductLoreAccordion';
 import ProductValuationChart from './products/ProductValuationChart';
+import { getProductValuationHistory } from '../api/products';
 
 
 interface CollectionItemDetailModalProps {
@@ -69,7 +70,14 @@ const CollectionItemDetailModal: React.FC<CollectionItemDetailModalProps> = ({ p
         }
     });
 
-    // Advanced Valuation Engine (Frontend Simulation)
+    const { data: valuationHistory } = useQuery({
+        queryKey: ['product-valuation-history', product.id],
+        queryFn: () => getProductValuationHistory(product.id),
+        enabled: !!product.id,
+        staleTime: 1000 * 60 * 5,
+    });
+
+    // Advanced Valuation Engine (100% EU, unificado con Evolución Ponderada & Fotos Trimestrales)
     const getMultiplier = (cond: string, grd: number) => {
         const mults: Record<string, number> = { 'MOC': 1.0, 'NEW': 0.75, 'LOOSE': 0.5 };
         const base = mults[cond.toUpperCase()] || 1.0;
@@ -78,12 +86,15 @@ const CollectionItemDetailModal: React.FC<CollectionItemDetailModalProps> = ({ p
     };
 
     const multiplier = getMultiplier(condition, grading);
-    const baseMarketVal = product.market_value || 0;
+    const liveWeightedVal = (valuationHistory && valuationHistory.current_weighted_price > 0)
+        ? valuationHistory.current_weighted_price
+        : 0;
+    const baseMarketVal = liveWeightedVal > 0 ? liveWeightedVal : (product.market_value || 0);
     const adjustedMarketVal = baseMarketVal * multiplier;
     const numericPrice = price === '' ? 0.0 : (parseFloat(price) || 0.0);
-    
-    // 1. Métrica: Rendimiento de Adquisición (Tu Precio vs Mercado Secundario P2P Actual)
-    const p2pBenchmark = (product.avg_p2p_price && product.avg_p2p_price > 0 ? product.avg_p2p_price : baseMarketVal) * multiplier;
+
+    // 1. Métrica: Rendimiento de Adquisición (Tu Precio vs Cotización Ponderada Actual)
+    const p2pBenchmark = adjustedMarketVal;
     const buyProfitLoss = numericPrice > 0 ? (p2pBenchmark - numericPrice) : 0;
     const buyRoi = numericPrice > 0 ? (buyProfitLoss / numericPrice) * 100 : 0;
 

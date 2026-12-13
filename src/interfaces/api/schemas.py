@@ -630,6 +630,7 @@ class ValuationHistoryPointOutput(BaseModel):
     max_price: float
     samples_count: int
     is_quarterly_snapshot: bool
+    is_carried_forward: bool = False
 
 
 class ProductValuationHistoryOutput(BaseModel):

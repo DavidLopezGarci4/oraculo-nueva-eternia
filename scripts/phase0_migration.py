@@ -284,9 +284,9 @@ def migrate_excel_to_db(excel_path: str, session, *, seed_collection: bool | Non
                             sub_category=sub_category,
                             variant_name=wave_str,
                             retail_price=retail_val,
-                            avg_market_price=avg_us,
-                            p25_price=p25_norm,
-                            p25_p2p_price=p25_norm,
+                            avg_market_price=0.0,
+                            p25_price=0.0,
+                            p25_p2p_price=0.0,
                             avg_p2p_price_us=avg_us,
                             release_year=year_int,
                             popularity_score=int(float(row.get("Popularity", 0))) if pd.notna(row.get("Popularity")) and str(row.get("Popularity")).strip() != "" else 0,
@@ -330,14 +330,11 @@ def migrate_excel_to_db(excel_path: str, session, *, seed_collection: bool | Non
                             stem_to_product_id[Path(resolved_path).stem] = product.id
                             cache_image_locally(resolved_path, product.id)
 
-                        # Coalesce pricing & metadata: NEVER overwrite valid >0 values with 0.0 from phantom rows
+                        # Coalesce pricing & metadata: NEVER overwrite EU valuation with US benchmarks
                         if retail_val > 0 and (is_primary_row_for_fid or not product.retail_price):
                             product.retail_price = retail_val
                         if avg_us > 0 and (is_primary_row_for_fid or not product.avg_p2p_price_us):
                             product.avg_p2p_price_us = avg_us
-                        if p25_norm > 0 and (is_primary_row_for_fid or not product.p25_p2p_price):
-                            product.p25_p2p_price = p25_norm
-                            product.p25_price = p25_norm
                         if year_int and (is_primary_row_for_fid or not product.release_year):
                             product.release_year = year_int
 
@@ -395,7 +392,7 @@ def migrate_excel_to_db(excel_path: str, session, *, seed_collection: bool | Non
                             existing_user_pids.add(product.id)
                             total_collected += 1
 
-            # Bulk recompute Master Nexus market statistics (preserves 80% EU / 20% US convergence in 1 SQL query!)
+            # Bulk recompute 100% EU market statistics & quarterly continuity in 1 O(1) pass
             sync_products_market_stats_bulk(session, touched_products.values())
             session.commit()
 

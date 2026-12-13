@@ -82,6 +82,36 @@ def quarters_between(later_yq: Tuple[int, int], earlier_yq: Tuple[int, int]) -> 
     return max(0, (later_yq[0] - earlier_yq[0]) * 4 + (later_yq[1] - earlier_yq[1]))
 
 
+def iter_quarters_inclusive(
+    start_yq: Tuple[int, int],
+    end_yq: Tuple[int, int],
+    *,
+    max_quarters: int = 40,
+) -> List[Tuple[int, int]]:
+    """
+    Genera la secuencia continua `(year, quarter)` desde `start_yq` hasta `end_yq` inclusive,
+    limitada a `max_quarters` trimestres para blindaje frente a fechas anómalas.
+    """
+    if start_yq > end_yq:
+        return []
+    span = (end_yq[0] - start_yq[0]) * 4 + (end_yq[1] - start_yq[1]) + 1
+    if span > max_quarters:
+        # Recortar desde atrás para conservar siempre la ventana reciente de `max_quarters`
+        start_linear = (end_yq[0] * 4 + (end_yq[1] - 1)) - (max_quarters - 1)
+        start_yq = (start_linear // 4, (start_linear % 4) + 1)
+
+    res: List[Tuple[int, int]] = []
+    yr, q = start_yq
+    while (yr, q) <= end_yq:
+        res.append((yr, q))
+        if q == 4:
+            yr += 1
+            q = 1
+        else:
+            q += 1
+    return res
+
+
 def tukey_filter_weighted(
     samples: Sequence[Tuple[float, float]],
     *,
@@ -228,8 +258,10 @@ def compute_quarterly_snapshots_for_product(
       tomando la mediana de esa oferta dentro del trimestre.
     - Complementa con `OfferModel` cuyas ofertas no tengan filas de historial en su trimestre.
     - Reconstruye trimestres pasados ya purgados usando `ProductMonthlyStatsModel` (`month 1..12`)
-      y respeta la inmutabilidad de fotos `"Quarterly-Weighted"` ya selladas en trimestres pasados
-      cuando el nuevo conteo sea inferior tras una purga FinOps.
+      y respeta la inmutabilidad de fotos `"Quarterly-Weighted"` con muestras reales (`offers_count > 0`)
+      ya selladas en trimestres pasados tras una purga FinOps.
+    - Arrastra la última foto válida (`offers_count = 0`, `is_carried_forward = True`) en cualquier
+      trimestre intermedio o actual sin ventas para no desvirtuar series ni caer a 0 EUR.
     """
     now_utc = ensure_utc(now) or datetime.now(timezone.utc)
     current_yq = (now_utc.year, quarter_from_month(now_utc.month))
@@ -300,20 +332,23 @@ def compute_quarterly_snapshots_for_product(
         quarter_samples[yq].append((float(o_price), weight))
 
     all_yqs = sorted(set(quarter_samples.keys()) | set(monthly_by_quarter.keys()) | set(sealed_quarterly.keys()))
-    snapshots: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    observed_snapshots: Dict[Tuple[int, int], Dict[str, Any]] = {}
 
     for yq in all_yqs:
         raw_votes = quarter_samples.get(yq, [])
         existing_sealed = sealed_quarterly.get(yq)
         monthly_rows = monthly_by_quarter.get(yq, [])
+        existing_sealed_cnt = int(existing_sealed.offers_count or 0) if existing_sealed is not None else 0
 
-        # Inmutabilidad para trimestres cerrados si la purga eliminó filas crudas
+        # Inmutabilidad para trimestres cerrados con muestras reales si la purga eliminó filas crudas
         if (
             existing_sealed is not None
             and yq < current_yq
-            and len(raw_votes) < int(existing_sealed.offers_count or 0)
+            and existing_sealed_cnt > 0
+            and len(raw_votes) < existing_sealed_cnt
+            and float(existing_sealed.avg_price or 0.0) > 0
         ):
-            snapshots[yq] = {
+            observed_snapshots[yq] = {
                 "year": yq[0],
                 "quarter": yq[1],
                 "label": quarter_label(yq[0], yq[1]),
@@ -325,8 +360,9 @@ def compute_quarterly_snapshots_for_product(
                 "min_price": round(float(existing_sealed.min_price or 0.0), 2),
                 "max_price": round(float(existing_sealed.max_price or 0.0), 2),
                 "std_dev_price": round(float(existing_sealed.std_dev_price or 0.0), 4),
-                "offers_count": int(existing_sealed.offers_count or 1),
+                "offers_count": existing_sealed_cnt,
                 "from_sealed": True,
+                "is_carried_forward": False,
             }
             continue
 
@@ -339,7 +375,7 @@ def compute_quarterly_snapshots_for_product(
             p25_p = weighted_quantile(filtered, 0.25)
             p75_p = weighted_quantile(filtered, 0.75)
             std_dev = statistics.stdev(filtered_prices) if len(filtered_prices) >= 2 else 0.0
-            snapshots[yq] = {
+            observed_snapshots[yq] = {
                 "year": yq[0],
                 "quarter": yq[1],
                 "label": quarter_label(yq[0], yq[1]),
@@ -353,6 +389,7 @@ def compute_quarterly_snapshots_for_product(
                 "std_dev_price": round(std_dev, 4),
                 "offers_count": len(filtered),
                 "from_sealed": False,
+                "is_carried_forward": False,
             }
         elif monthly_rows:
             # Reconstrucción a partir de estadísticas mensuales 1..12 (datos > 6M ya purgados)
@@ -387,7 +424,7 @@ def compute_quarterly_snapshots_for_product(
                 med_p = weighted_quantile(m_samples, 0.50)
                 p25_p = weighted_mean(m_p25_samples) if m_p25_samples else med_p
                 p75_p = weighted_mean(m_p75_samples) if m_p75_samples else med_p
-                snapshots[yq] = {
+                observed_snapshots[yq] = {
                     "year": yq[0],
                     "quarter": yq[1],
                     "label": quarter_label(yq[0], yq[1]),
@@ -401,9 +438,10 @@ def compute_quarterly_snapshots_for_product(
                     "std_dev_price": 0.0,
                     "offers_count": max(1, total_cnt),
                     "from_sealed": False,
+                    "is_carried_forward": False,
                 }
-        elif existing_sealed is not None and float(existing_sealed.avg_price or 0.0) > 0:
-            snapshots[yq] = {
+        elif existing_sealed is not None and existing_sealed_cnt > 0 and float(existing_sealed.avg_price or 0.0) > 0:
+            observed_snapshots[yq] = {
                 "year": yq[0],
                 "quarter": yq[1],
                 "label": quarter_label(yq[0], yq[1]),
@@ -415,8 +453,41 @@ def compute_quarterly_snapshots_for_product(
                 "min_price": round(float(existing_sealed.min_price or 0.0), 2),
                 "max_price": round(float(existing_sealed.max_price or 0.0), 2),
                 "std_dev_price": round(float(existing_sealed.std_dev_price or 0.0), 4),
-                "offers_count": int(existing_sealed.offers_count or 1),
+                "offers_count": existing_sealed_cnt,
                 "from_sealed": True,
+                "is_carried_forward": False,
+            }
+
+    if not observed_snapshots:
+        return {}
+
+    # Arrastrar última foto válida (carry-forward, offers_count=0) en trimestres vacíos hasta hoy
+    first_yq = min(observed_snapshots.keys())
+    last_yq = max(max(observed_snapshots.keys()), current_yq)
+    snapshots: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    last_valid_snap: Optional[Dict[str, Any]] = None
+
+    for yq in iter_quarters_inclusive(first_yq, last_yq):
+        obs = observed_snapshots.get(yq)
+        if obs is not None and float(obs.get("avg_price") or 0.0) > 0:
+            snapshots[yq] = obs
+            last_valid_snap = obs
+        elif last_valid_snap is not None:
+            snapshots[yq] = {
+                "year": yq[0],
+                "quarter": yq[1],
+                "label": quarter_label(yq[0], yq[1]),
+                "date": quarter_end_datetime(yq[0], yq[1]).date().isoformat(),
+                "avg_price": last_valid_snap["avg_price"],
+                "median_price": last_valid_snap["median_price"],
+                "p25_price": last_valid_snap["p25_price"],
+                "p75_price": last_valid_snap["p75_price"],
+                "min_price": last_valid_snap["min_price"],
+                "max_price": last_valid_snap["max_price"],
+                "std_dev_price": 0.0,
+                "offers_count": 0,
+                "from_sealed": False,
+                "is_carried_forward": True,
             }
 
     return snapshots
@@ -431,12 +502,12 @@ def compute_product_historical_metrics(
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """
-    Calcula las métricas persistentes de mercado de una figura integrando:
-    - Ofertas activas/vendidas recientes (deduplicadas, ponderadas por recencia e IQR).
-    - Fotos trimestrales históricas `"Quarterly-Weighted"` (y mensuales heredadas) para
-      garantizar continuidad de valoración y Guía de Compra P25 cuando las ofertas activas
-      desaparecen temporalmente.
-    - Convergencia Master Nexus con el benchmark US (`avg_p2p_price_us`).
+    Calcula las métricas persistentes de mercado 100% europeo de una figura integrando:
+    - Ofertas activas/vendidas recientes en Europa (deduplicadas, ponderadas por recencia e IQR).
+    - Fotos trimestrales reales `"Quarterly-Weighted"` (y mensuales heredadas), usando las
+      fotos arrastradas (`offers_count == 0`) solo para continuidad temporal de gráficas sin
+      diluir el cálculo ponderado.
+    - Descarte total (0%) de `avg_p2p_price_us` en valoración y Guía de Compra P25.
     """
     now_utc = ensure_utc(now) or datetime.now(timezone.utc)
     current_yq = (now_utc.year, quarter_from_month(now_utc.month))
@@ -449,19 +520,28 @@ def compute_product_historical_metrics(
         now=now_utc,
     )
 
-    has_quarterly_sealed = any(is_quarterly_stat_row(st) for st in existing_stats)
+    real_quarterly_rows = [
+        st for st in existing_stats
+        if is_quarterly_stat_row(st) and int(getattr(st, "offers_count", 0) or 0) > 0
+    ]
+    has_quarterly_sealed = len(real_quarterly_rows) > 0
 
-    # Memoria histórica ponderada a partir de fotos trimestrales
+    # Memoria histórica ponderada calculada ÚNICAMENTE sobre trimestres con observaciones reales (offers_count > 0)
+    sorted_yqs = sorted(quarterly_snapshots.keys())
+    real_yqs = [
+        yq for yq in sorted_yqs
+        if not quarterly_snapshots[yq].get("is_carried_forward")
+        and int(quarterly_snapshots[yq].get("offers_count") or 0) > 0
+        and float(quarterly_snapshots[yq].get("avg_price") or 0.0) > 0
+    ]
+    latest_real_yq = real_yqs[-1] if real_yqs else current_yq
+
     q_avg_samples: List[Tuple[float, float]] = []
     q_p25_samples: List[Tuple[float, float]] = []
-    sorted_yqs = sorted(quarterly_snapshots.keys())
-    for yq in sorted_yqs:
+    for yq in real_yqs:
         snap = quarterly_snapshots[yq]
         snap_avg = float(snap.get("avg_price") or 0.0)
-        if snap_avg <= 0:
-            continue
-        q_age = quarters_between(current_yq, yq)
-        # Half-life de 2 trimestres con amortiguación logarítmica por volumen de ofertas
+        q_age = quarters_between(latest_real_yq, yq)
         w_q = (0.5 ** (q_age / 2.0)) * max(1.0, math.log2(1.0 + max(1, int(snap.get("offers_count") or 1))))
         q_avg_samples.append((snap_avg, w_q))
         snap_p25 = float(snap.get("p25_price") or snap_avg)
@@ -471,7 +551,7 @@ def compute_product_historical_metrics(
     hist_quarterly_avg = weighted_mean(q_avg_samples)
     hist_quarterly_p25 = weighted_mean(q_p25_samples) if q_p25_samples else hist_quarterly_avg
 
-    # Métricas por canal (compatibilidad con APIs actuales y DealScorer)
+    # Métricas por canal (100% EU)
     retail_vals = [
         float(o.price)
         for o in deduped_offers
@@ -511,7 +591,6 @@ def compute_product_historical_metrics(
         w = math.exp(-decay_lambda * age_days) * avail_boost
         active_samples.append((float(o.price), w))
 
-    # Filtro anti-outliers y guarda contra ofertas anómalas extremadamente bajas frente al histórico
     if active_samples:
         active_samples = tukey_filter_weighted(active_samples)
         if len(active_samples) < 4 and hist_quarterly_avg > 0:
@@ -526,69 +605,43 @@ def compute_product_historical_metrics(
     prev_avg_market = float(getattr(product, "avg_market_price", 0.0) or 0.0)
     prev_p25 = float(getattr(product, "p25_price", 0.0) or 0.0)
 
-    valuation_source = "unpriced"
+    has_prior_closed_quarter = any(yq < current_yq for yq in real_yqs)
+    valuation_source = "launch_msrp"
     recommended_p25 = 0.0
 
-    if eu_avg > 0 and us_avg > 0 and not has_quarterly_sealed:
-        # Preserva exactamente el algoritmo Master Nexus 80% EU + 20% US cuando hay P2P EU vivo sin fotos previas
-        weighted_avg = (eu_avg * 0.8) + (us_avg * 0.2)
-        gap = ((eu_avg - us_avg) / us_avg) * 100.0
-        recommended_p25 = eu_p25 if eu_p25 > 0 else round(weighted_avg * 0.88, 2)
-        valuation_source = "active_market"
-    elif active_weighted_avg > 0 and hist_quarterly_avg > 0 and has_quarterly_sealed:
-        # Blend equilibrado entre pulso activo actual y memoria trimestral ponderada
-        local_fmv = 0.60 * active_weighted_avg + 0.40 * hist_quarterly_avg
+    if active_weighted_avg > 0 and hist_quarterly_avg > 0 and has_quarterly_sealed and has_prior_closed_quarter:
+        # Pulso activo combinado con memoria histórica real europea (60% activo + 40% histórico)
+        weighted_avg = 0.60 * active_weighted_avg + 0.40 * hist_quarterly_avg
         recommended_p25 = 0.60 * (active_p25 or active_weighted_avg) + 0.40 * hist_quarterly_p25
-        if us_avg > 0:
-            weighted_avg = (local_fmv * 0.85) + (us_avg * 0.15)
-            gap = ((local_fmv - us_avg) / us_avg) * 100.0
-        else:
-            weighted_avg = local_fmv
-            gap = 0.0
         valuation_source = "historical_blend"
     elif active_weighted_avg > 0:
-        # Solo mercado vivo actual (sin fotos trimestrales previas selladas)
+        # Solo mercado vivo europeo (si hay P2P activo conserva su referencia P2P; si no, media Retail)
         if eu_avg > 0:
-            local_fmv = eu_avg
+            weighted_avg = eu_avg
             recommended_p25 = eu_p25 if eu_p25 > 0 else active_p25
         else:
-            local_fmv = active_weighted_avg
-            recommended_p25 = active_p25 if active_p25 > 0 else round(local_fmv * 0.88, 2)
-        if us_avg > 0:
-            weighted_avg = (local_fmv * 0.80) + (us_avg * 0.20)
-            gap = ((local_fmv - us_avg) / us_avg) * 100.0
-        else:
-            weighted_avg = local_fmv
-            gap = 0.0
+            weighted_avg = active_weighted_avg
+            recommended_p25 = active_p25 if active_p25 > 0 else round(active_weighted_avg * 0.88, 2)
         valuation_source = "active_market"
     elif hist_quarterly_avg > 0:
-        # CERO ofertas activas hoy: preservamos la memoria histórica ponderada (nunca volver a 0 ni al PVP)
-        if us_avg > 0:
-            weighted_avg = (hist_quarterly_avg * 0.85) + (us_avg * 0.15)
-            gap = ((hist_quarterly_avg - us_avg) / us_avg) * 100.0
-        else:
-            weighted_avg = hist_quarterly_avg
-            gap = 0.0
-        recommended_p25 = hist_quarterly_p25 if hist_quarterly_p25 > 0 else round(weighted_avg * 0.88, 2)
+        # 0 ofertas activas hoy -> 100% memoria histórica ponderada europea (nunca baja al PVP ni se contamina con EE. UU.)
+        weighted_avg = hist_quarterly_avg
+        recommended_p25 = hist_quarterly_p25 if hist_quarterly_p25 > 0 else round(hist_quarterly_avg * 0.88, 2)
         valuation_source = "historical_memory"
-    elif us_avg > 0:
-        weighted_avg = us_avg
-        gap = 0.0
-        recommended_p25 = round(us_avg * 0.88, 2)
-        valuation_source = "us_benchmark"
-    elif prev_avg_market > 0:
-        # Mantiene valoración histórica previamente consolidada si aún no se cargaron stats
+    elif prev_avg_market > 0 and not (us_avg > 0 and abs(prev_avg_market - us_avg) < 0.05):
+        # Conservar valoración previa solo si NO es una copia heredada del precio americano (AF411 US)
         weighted_avg = prev_avg_market
-        gap = float(getattr(product, "market_gap", 0.0) or 0.0)
         recommended_p25 = prev_p25 if prev_p25 > 0 else round(prev_avg_market * 0.88, 2)
         valuation_source = "historical_memory"
     else:
+        # Sin mercado europeo ni histórico previo -> limpiar posibles restos US antiguos para usar PVP salida
         weighted_avg = 0.0
-        gap = 0.0
         recommended_p25 = 0.0
         valuation_source = "launch_msrp"
 
-    # Momentum dinámico comparado con el trimestre cerrado anterior (o trimestre más antiguo)
+    gap = ((eu_avg - us_avg) / us_avg * 100.0) if (eu_avg > 0 and us_avg > 0) else 0.0
+
+    # Momentum dinámico comparado entre últimos puntos reales o respecto al trimestre previo
     momentum = 1.0
     final_fmv = round(weighted_avg, 2)
     closed_yqs = [yq for yq in sorted_yqs if yq < current_yq and quarterly_snapshots[yq]["avg_price"] > 0]
@@ -610,7 +663,7 @@ def compute_product_historical_metrics(
         "avg_p2p_price_eu": persisted_p2p_eu,
         "avg_p2p_price": persisted_p2p_eu,
         "avg_market_price": final_fmv,
-        "p25_price": round(recommended_p25, 2) if recommended_p25 > 0 else round(prev_p25, 2),
+        "p25_price": round(recommended_p25, 2) if recommended_p25 > 0 else (0.0 if valuation_source == "launch_msrp" else round(prev_p25, 2)),
         "p25_p2p_price": eu_p25 if eu_p25 > 0 else (round(recommended_p25, 2) if recommended_p25 > 0 else 0.0),
         "market_gap": round(gap, 2),
         "market_momentum": momentum,
@@ -628,10 +681,16 @@ def apply_computed_metrics_to_product(product: Any, metrics: Dict[str, Any]) -> 
     product.avg_p2p_price_eu = metrics["avg_p2p_price_eu"]
     product.avg_p2p_price = metrics["avg_p2p_price"]
     product.market_gap = metrics["market_gap"]
-    if metrics["avg_market_price"] > 0 or not (getattr(product, "avg_market_price", 0.0) or 0.0) > 0:
-        product.avg_market_price = metrics["avg_market_price"]
-    if metrics["p25_price"] > 0:
-        product.p25_price = metrics["p25_price"]
-    if metrics["p25_p2p_price"] > 0:
-        product.p25_p2p_price = metrics["p25_p2p_price"]
+    if metrics["valuation_source"] == "launch_msrp":
+        product.avg_market_price = 0.0
+        product.p25_price = 0.0
+        product.p25_p2p_price = 0.0
+    else:
+        if metrics["avg_market_price"] > 0 or not (getattr(product, "avg_market_price", 0.0) or 0.0) > 0:
+            product.avg_market_price = metrics["avg_market_price"]
+        if metrics["p25_price"] > 0:
+            product.p25_price = metrics["p25_price"]
+        if metrics["p25_p2p_price"] > 0:
+            product.p25_p2p_price = metrics["p25_p2p_price"]
+    product.market_momentum = metrics["market_momentum"]
     product.market_momentum = metrics["market_momentum"]

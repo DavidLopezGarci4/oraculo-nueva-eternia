@@ -136,8 +136,6 @@ class ValuationService:
             consolidated = round(hist_weighted, 2)
         elif product.avg_p2p_price and product.avg_p2p_price > 0:
             consolidated = float(product.avg_p2p_price)
-        elif getattr(product, "avg_p2p_price_us", None) and product.avg_p2p_price_us > 0:
-            consolidated = float(product.avg_p2p_price_us)
         elif product.avg_retail_price and product.avg_retail_price > 0:
             consolidated = float(product.avg_retail_price)
         elif product.retail_price and product.retail_price > 0:

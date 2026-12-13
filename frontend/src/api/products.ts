@@ -21,6 +21,7 @@ export interface ValuationHistoryPoint {
     max_price: number;
     samples_count: number;
     is_quarterly_snapshot: boolean;
+    is_carried_forward?: boolean;
 }
 
 export interface ProductValuationHistory {

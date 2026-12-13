@@ -362,15 +362,23 @@ const ProductValuationChart: React.FC<ProductValuationChartProps> = ({
                         {/* Puntos de cada foto trimestral / actual */}
                         {plotPoints.map((pt, idx) => {
                             const isActive = hoverIdx === idx;
+                            const isCarried = Boolean(pt.point.is_carried_forward);
                             return (
                                 <g key={`${pt.point.period_label}-${idx}`}>
                                     <circle
                                         cx={pt.x}
                                         cy={pt.y}
                                         r={isActive ? 5.5 : 3.8}
-                                        fill={pt.point.is_quarterly_snapshot ? '#0f172a' : '#ffffff'}
-                                        stroke={accentStroke}
-                                        strokeWidth={2.2}
+                                        fill={
+                                            !pt.point.is_quarterly_snapshot
+                                                ? '#ffffff'
+                                                : isCarried
+                                                    ? '#1e293b'
+                                                    : '#0f172a'
+                                        }
+                                        stroke={isCarried ? '#f59e0b' : accentStroke}
+                                        strokeWidth={isCarried ? 1.8 : 2.2}
+                                        strokeDasharray={isCarried ? '2 2' : undefined}
                                     />
                                     <text
                                         x={pt.x}
@@ -438,7 +446,9 @@ const ProductValuationChart: React.FC<ProductValuationChartProps> = ({
                                 Guía Compra P25: {hovered.buy_guide_p25.toFixed(2)} €
                             </div>
                             <div className="text-[9px] text-slate-400">
-                                {hovered.samples_count} muestra{hovered.samples_count === 1 ? '' : 's'}
+                                {hovered.is_carried_forward
+                                    ? 'Foto arrastrada (0 ofertas en el trimestre)'
+                                    : `${hovered.samples_count} muestra${hovered.samples_count === 1 ? '' : 's'}`}
                             </div>
                         </div>
                     )}

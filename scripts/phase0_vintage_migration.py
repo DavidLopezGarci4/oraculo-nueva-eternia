@@ -253,9 +253,9 @@ def migrate_excel_to_db(excel_path: str, session, *, seed_collection: bool | Non
                             sub_category=sub_category,
                             variant_name=wave_str,
                             retail_price=retail_val,
-                            avg_market_price=avg_us,
-                            p25_price=p25_norm,
-                            p25_p2p_price=p25_norm,
+                            avg_market_price=0.0,
+                            p25_price=0.0,
+                            p25_p2p_price=0.0,
                             avg_p2p_price_us=avg_us,
                             release_year=year_int,
                             popularity_score=int(float(row.get("Popularity", 0))) if pd.notna(row.get("Popularity")) and str(row.get("Popularity")).strip() != "" else 0,
@@ -292,9 +292,6 @@ def migrate_excel_to_db(excel_path: str, session, *, seed_collection: bool | Non
                             product.retail_price = retail_val
                         if avg_us > 0 and (is_primary_row or not product.avg_p2p_price_us):
                             product.avg_p2p_price_us = avg_us
-                        if p25_norm > 0 and (is_primary_row or not product.p25_p2p_price):
-                            product.p25_p2p_price = p25_norm
-                            product.p25_price = p25_norm
                         if year_int and (is_primary_row or not product.release_year):
                             product.release_year = year_int
 

@@ -96,6 +96,31 @@ async def lifespan(app: FastAPI):
                     LoreHarvesterService.seed_incremental_dual(db_session)
         except Exception as e_lore:
             logger.warning(f"Aviso en auto-sembrado de Lore: {e_lore}")
+
+        # Reconciliación única idempotente de valoraciones 100% europeas y fotos trimestrales continuas
+        try:
+            from src.application.services.maintenance_service import MaintenanceService
+            from src.domain.models import SystemConfigModel
+
+            with SessionCloud() as db_session:
+                marker = db_session.query(SystemConfigModel).filter(
+                    SystemConfigModel.key == "eu_quarterly_carryforward_v1"
+                ).first()
+                if marker is None:
+                    res = MaintenanceService.reconcile_historical_valuations(db_session)
+                    db_session.add(
+                        SystemConfigModel(
+                            key="eu_quarterly_carryforward_v1",
+                            value=f"products={res['products_updated']},quarters={res['quarterly_snapshots_saved']}",
+                        )
+                    )
+                    db_session.commit()
+                    logger.info(
+                        f"⚖️ Reconciliación histórica EU-only completada: {res['products_updated']} productos, "
+                        f"{res['quarterly_snapshots_saved']} fotos trimestrales."
+                    )
+        except Exception as e_rec:
+            logger.warning(f"Aviso en reconciliación histórica trimestral: {e_rec}")
     except Exception as e:
         logger.error(f"Startup initialization failed: {e}")
     yield

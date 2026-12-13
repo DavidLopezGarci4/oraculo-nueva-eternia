@@ -580,8 +580,14 @@ def get_product_valuation_history(product_id: int):
 
         launch_msrp = round(float(product.retail_price or 0.0), 2)
         current_weighted = round(float(metrics["avg_market_price"] or 0.0), 2)
-        if current_weighted <= 0 and float(product.avg_market_price or 0.0) > 0:
-            current_weighted = round(float(product.avg_market_price), 2)
+        if (
+            current_weighted <= 0
+            and metrics["valuation_source"] != "launch_msrp"
+            and float(product.avg_market_price or 0.0) > 0
+        ):
+            us_val = float(product.avg_p2p_price_us or 0.0)
+            if not (us_val > 0 and abs(float(product.avg_market_price) - us_val) < 0.05):
+                current_weighted = round(float(product.avg_market_price), 2)
 
         recommended_buy = round(float(metrics["p25_price"] or 0.0), 2)
         if recommended_buy <= 0 and current_weighted > 0:
@@ -593,6 +599,7 @@ def get_product_valuation_history(product_id: int):
 
         series = []
         q_snaps = metrics.get("quarterly_snapshots") or {}
+        real_quarters_count = 0
         for yq in sorted(q_snaps.keys()):
             snap = q_snaps[yq]
             w_p = round(float(snap.get("avg_price") or 0.0), 2)
@@ -601,6 +608,10 @@ def get_product_valuation_history(product_id: int):
             p25_val = round(float(snap.get("p25_price") or w_p), 2)
             min_v = round(float(snap.get("min_price") or w_p), 2)
             max_v = round(float(snap.get("max_price") or w_p), 2)
+            carried = bool(snap.get("is_carried_forward", False))
+            cnt = 0 if carried else int(snap.get("offers_count") or 0)
+            if not carried and cnt > 0:
+                real_quarters_count += 1
             series.append({
                 "period_label": snap["label"],
                 "date": snap["date"],
@@ -608,31 +619,28 @@ def get_product_valuation_history(product_id: int):
                 "buy_guide_p25": min(p25_val, w_p),
                 "min_price": min_v,
                 "max_price": max_v,
-                "samples_count": int(snap.get("offers_count") or 1),
+                "samples_count": cnt,
                 "is_quarterly_snapshot": True,
+                "is_carried_forward": carried,
             })
 
-        historical_quarters_count = len(series)
         today_iso = now.date().isoformat()
-        if current_weighted > 0:
-            need_current_point = (
-                not series
-                or abs(series[-1]["weighted_price"] - current_weighted) >= 0.01
-                or metrics["active_offers_count"] > 0
-            )
-            if need_current_point:
-                min_cur = round(min([float(o.price) for o in offers if o.is_available and o.price > 0], default=current_weighted), 2)
-                max_cur = round(max([float(o.price) for o in offers if o.is_available and o.price > 0], default=current_weighted), 2)
-                series.append({
-                    "period_label": "Actual",
-                    "date": today_iso,
-                    "weighted_price": current_weighted,
-                    "buy_guide_p25": min(recommended_buy, current_weighted) if recommended_buy > 0 else round(current_weighted * 0.88, 2),
-                    "min_price": min_cur,
-                    "max_price": max_cur,
-                    "samples_count": max(1, metrics["active_offers_count"]),
-                    "is_quarterly_snapshot": False,
-                })
+        # Solo añadimos un punto final "Actual" cuando existen ofertas activas hoy
+        # o cuando aún no hay fotos trimestrales previas pero sí valoración.
+        if current_weighted > 0 and (metrics["active_offers_count"] > 0 or not series):
+            min_cur = round(min([float(o.price) for o in offers if o.is_available and o.price > 0], default=current_weighted), 2)
+            max_cur = round(max([float(o.price) for o in offers if o.is_available and o.price > 0], default=current_weighted), 2)
+            series.append({
+                "period_label": "Actual",
+                "date": today_iso,
+                "weighted_price": current_weighted,
+                "buy_guide_p25": min(recommended_buy, current_weighted) if recommended_buy > 0 else round(current_weighted * 0.88, 2),
+                "min_price": min_cur,
+                "max_price": max_cur,
+                "samples_count": max(1, metrics["active_offers_count"]),
+                "is_quarterly_snapshot": False,
+                "is_carried_forward": False,
+            })
 
         app_eur = 0.0
         app_pct = 0.0
@@ -642,10 +650,11 @@ def get_product_valuation_history(product_id: int):
 
         q_change_pct = 0.0
         if len(series) >= 2:
+            last_pt = series[-1]
             prev_pt = series[-2]
-            if prev_pt["weighted_price"] > 0 and current_weighted > 0:
+            if prev_pt["weighted_price"] > 0 and last_pt["weighted_price"] > 0:
                 q_change_pct = round(
-                    ((current_weighted - prev_pt["weighted_price"]) / prev_pt["weighted_price"]) * 100.0,
+                    ((last_pt["weighted_price"] - prev_pt["weighted_price"]) / prev_pt["weighted_price"]) * 100.0,
                     1,
                 )
 
@@ -657,8 +666,7 @@ def get_product_valuation_history(product_id: int):
             "historical_memory": "Memoria histórica trimestral (sin ofertas activas hoy)",
             "historical_blend": "Pulso activo + memoria histórica trimestral",
             "active_market": "Mercado activo ponderado reciente",
-            "us_benchmark": "Referencia mercado internacional (US)",
-            "launch_msrp": "Sin historial de mercado (PVP de salida)",
+            "launch_msrp": "Sin historial de mercado europeo (PVP de salida)",
             "unpriced": "Sin datos de precio registrados",
         }
 
@@ -675,9 +683,9 @@ def get_product_valuation_history(product_id: int):
             "appreciation_vs_msrp_pct": app_pct,
             "quarterly_change_pct": q_change_pct,
             "active_offers_count": int(metrics["active_offers_count"]),
-            "historical_quarters_count": historical_quarters_count,
+            "historical_quarters_count": real_quarters_count,
             "valuation_source": source,
-            "confidence_label": confidence_map.get(source, "Mercado ponderado"),
+            "confidence_label": confidence_map.get(source, "Mercado ponderado europeo"),
             "series": series,
         }
 

@@ -386,8 +386,8 @@ def test_atomic_product_merge_preserves_user_collections_prices_monthly_stats_an
         assert refreshed.upc == "887961111111"
         assert refreshed.asin == "B0TEMP0001"
         assert refreshed.avg_p2p_price_us == 45.0
-        # 80% EU P2P (35.0) + 20% US (45.0) = 37.0
-        assert refreshed.avg_market_price == 37.0
+        # 100% EU P2P (35.0) sin peso estadounidense
+        assert refreshed.avg_market_price == 35.0
 
         # Offers: duplicate Tradeinn URL collapsed into 1 row + 1 Vinted row = 2 offers total
         final_offers = db.query(OfferModel).filter_by(product_id=target_id).all()
@@ -501,8 +501,8 @@ def test_phase0_migration_protects_eu_market_price_us_benchmarks_and_user_collec
         assert teela.upc == "194735333257"
         assert teela.asin == "B0FHKLMW62"  # Coalesced from old row when top row had empty ASIN!
         assert teela.avg_p2p_price_us == 23.0  # 25.00 USD * 0.92, NOT clobbered to 0.0 by bottom row!
-        # Master Nexus 80% EU (30.0) + 20% US (23.0) = 28.60 EUR!
-        assert teela.avg_market_price == 28.6
+        # 100% EU P2P (30.00 EUR) sin contaminación de EE. UU.
+        assert teela.avg_market_price == 30.0
 
         # Zombie resurrection prevented: Teela was NOT added to David's collection, and He-Man price 42.00 is intact
         david_items = db.query(CollectionItemModel).filter_by(owner_id=david.id).all()

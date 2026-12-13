@@ -165,7 +165,7 @@ class MaintenanceService:
 
                 stats["monthly_stats_saved"] += 1
 
-            # 3b. Sellar fotos trimestrales ponderadas ("Quarterly-Weighted", mes 101..104) ANTES de purgar
+            # 3b. Sellar fotos trimestrales ponderadas ("Quarterly-Weighted", mes 101..104, incl. arrastre en vacíos) ANTES de purgar
             for prod in products:
                 pid = prod.id
                 q_snapshots = compute_quarterly_snapshots_for_product(
@@ -180,6 +180,7 @@ class MaintenanceService:
                     q_month = encode_quarter_month(q_num)
                     q_key = (pid, yr, q_month, QUARTERLY_SOURCE_TYPE)
                     q_record = existing_stats_map.get(q_key)
+                    new_cnt = int(snap.get("offers_count") or 0)
                     if not q_record:
                         q_record = ProductMonthlyStatsModel(
                             product_id=pid,
@@ -191,7 +192,8 @@ class MaintenanceService:
                         existing_stats_map[q_key] = q_record
                         stats_by_pid[pid].append(q_record)
                     else:
-                        if (yr, q_num) < current_yq and snap["offers_count"] < (q_record.offers_count or 0):
+                        existing_cnt = int(q_record.offers_count or 0)
+                        if (yr, q_num) < current_yq and existing_cnt > 0 and new_cnt < existing_cnt:
                             continue
 
                     q_record.avg_price = snap["avg_price"]
@@ -201,7 +203,7 @@ class MaintenanceService:
                     q_record.std_dev_price = snap["std_dev_price"]
                     q_record.p25_price = snap["p25_price"]
                     q_record.p75_price = snap["p75_price"]
-                    q_record.offers_count = snap["offers_count"]
+                    q_record.offers_count = new_cnt
                     q_record.updated_at = now
                     stats["quarterly_snapshots_saved"] += 1
 
@@ -326,3 +328,118 @@ class MaintenanceService:
             db.rollback()
             logger.error(f"❌ Error durante el mantenimiento de base de datos: {e}")
             raise e
+
+    @staticmethod
+    def reconcile_historical_valuations(db) -> Dict[str, Any]:
+        """
+        Reconciliación idempotente O(1) de valoraciones 100% europeas y fotos trimestrales
+        continuas (con arrastre de última foto en trimestres vacíos), sin purgar ni
+        modificar ofertas ni esquema (cero DDL).
+        """
+        now = datetime.now(timezone.utc)
+        current_yq = (now.year, quarter_from_month(now.month))
+        products = db.query(ProductModel).all()
+
+        all_price_rows = (
+            db.query(
+                OfferModel.product_id,
+                PriceHistoryModel.offer_id,
+                PriceHistoryModel.price,
+                PriceHistoryModel.recorded_at,
+                OfferModel.source_type,
+                OfferModel.is_sold,
+            )
+            .join(OfferModel, PriceHistoryModel.offer_id == OfferModel.id)
+            .filter(OfferModel.product_id.isnot(None))
+            .all()
+        )
+        raw_history_by_pid: dict[int, list[tuple]] = defaultdict(list)
+        for prod_id, offer_id, price_val, recorded_at, source_type, is_sold in all_price_rows:
+            if not recorded_at or prod_id is None:
+                continue
+            if recorded_at.tzinfo is None:
+                recorded_at = recorded_at.replace(tzinfo=timezone.utc)
+            raw_history_by_pid[prod_id].append(
+                (offer_id, float(price_val), recorded_at, source_type or "Retail", bool(is_sold))
+            )
+
+        existing_stats_rows = db.query(ProductMonthlyStatsModel).all()
+        existing_stats_map: dict[tuple[int, int, int, str], ProductMonthlyStatsModel] = {}
+        stats_by_pid: dict[int, list[ProductMonthlyStatsModel]] = defaultdict(list)
+        for s in existing_stats_rows:
+            existing_stats_map[(s.product_id, s.year, s.month, s.source_type)] = s
+            stats_by_pid[s.product_id].append(s)
+
+        all_linked_offers = (
+            db.query(OfferModel)
+            .filter(OfferModel.product_id.isnot(None))
+            .all()
+        )
+        offers_by_pid: dict[int, list[OfferModel]] = defaultdict(list)
+        for off in all_linked_offers:
+            offers_by_pid[off.product_id].append(off)
+
+        snapshots_saved = 0
+        products_updated = 0
+
+        for prod in products:
+            pid = prod.id
+            p_hist = raw_history_by_pid.get(pid, [])
+            p_offers = offers_by_pid.get(pid, [])
+            p_stats = stats_by_pid.get(pid, [])
+            if not p_offers and not p_stats and not (prod.avg_market_price or 0.0) and not (prod.avg_p2p_price_us or 0.0):
+                continue
+
+            q_snapshots = compute_quarterly_snapshots_for_product(
+                p_hist, p_offers, p_stats, now=now
+            )
+            for (yr, q_num), snap in q_snapshots.items():
+                if snap.get("avg_price", 0.0) <= 0:
+                    continue
+                q_month = encode_quarter_month(q_num)
+                q_key = (pid, yr, q_month, QUARTERLY_SOURCE_TYPE)
+                q_record = existing_stats_map.get(q_key)
+                new_cnt = int(snap.get("offers_count") or 0)
+                if not q_record:
+                    q_record = ProductMonthlyStatsModel(
+                        product_id=pid,
+                        year=yr,
+                        month=q_month,
+                        source_type=QUARTERLY_SOURCE_TYPE,
+                    )
+                    db.add(q_record)
+                    existing_stats_map[q_key] = q_record
+                    p_stats.append(q_record)
+                else:
+                    existing_cnt = int(q_record.offers_count or 0)
+                    if (yr, q_num) < current_yq and existing_cnt > 0 and new_cnt < existing_cnt:
+                        continue
+
+                q_record.avg_price = snap["avg_price"]
+                q_record.median_price = snap["median_price"]
+                q_record.min_price = snap["min_price"]
+                q_record.max_price = snap["max_price"]
+                q_record.std_dev_price = snap["std_dev_price"]
+                q_record.p25_price = snap["p25_price"]
+                q_record.p75_price = snap["p75_price"]
+                q_record.offers_count = new_cnt
+                q_record.updated_at = now
+                snapshots_saved += 1
+
+            metrics = compute_product_historical_metrics(
+                prod, p_offers, p_stats, raw_history_rows=p_hist, now=now
+            )
+            apply_computed_metrics_to_product(prod, metrics)
+            products_updated += 1
+
+        db.commit()
+        try:
+            from src.application.services.market_analytics_service import MarketAnalyticsService
+            MarketAnalyticsService.invalidate_market_index_cache()
+        except Exception:
+            pass
+
+        return {
+            "products_updated": products_updated,
+            "quarterly_snapshots_saved": snapshots_saved,
+        }

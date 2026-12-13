@@ -13,6 +13,7 @@ from sqlalchemy.orm import sessionmaker
 from src.application.services.catalog_consolidation_service import merge_products_atomic
 from src.application.services.historical_valuation_service import (
     QUARTERLY_SOURCE_TYPE,
+    compute_quarterly_snapshots_for_product,
     encode_quarter_month,
     quarter_from_month,
 )
@@ -303,3 +304,139 @@ def test_merge_products_atomic_preserves_quarterly_snapshots():
         assert merged_q.avg_price == 55.0
         assert merged_q.min_price == 48.0
         assert merged_q.max_price == 65.0
+
+
+def test_us_benchmark_zero_weight_and_reconcile_cleans_legacy_us_prices(client):
+    """
+    Red Team Test:
+    1. Descarte total (0%) de `avg_p2p_price_us`: una figura con historial europeo (~115 EUR)
+       y un benchmark US viejo de 51.58 EUR jamás se mezcla ni cae al 51.58 EUR ni muestra caída
+       falsa cuando hoy hay 0 ofertas activas.
+    2. Si una figura nunca tuvo mercado europeo y su `avg_market_price` era una copia vieja
+       de `avg_p2p_price_us` (51.58 EUR), `reconcile_historical_valuations` la limpia a 0.0
+       para que `ValuationService` utilice únicamente su `retail_price` (45.0 EUR).
+    """
+    with _TestSession() as db:
+        eu_fig = ProductModel(
+            name="RedTeam EU Memory Fig",
+            figure_id="QVAL-RT-EU-1",
+            sub_category="Origins",
+            is_vintage=False,
+            retail_price=45.0,
+            avg_p2p_price_us=51.58,
+            avg_market_price=51.58,  # Dato viejo contaminado antes de reconciliar
+        )
+        us_only_fig = ProductModel(
+            name="RedTeam US Only Fig",
+            figure_id="QVAL-RT-US-1",
+            sub_category="Origins",
+            is_vintage=False,
+            retail_price=45.0,
+            avg_p2p_price_us=51.58,
+            avg_market_price=51.58,  # Copia heredada de AF411 US sin historial EU
+        )
+        db.add_all([eu_fig, us_only_fig])
+        db.flush()
+
+        now = datetime.now(timezone.utc)
+        q_curr = quarter_from_month(now.month)
+        prev_yr, prev_q = (now.year - 1, 4) if q_curr == 1 else (now.year, q_curr - 1)
+        prev_prev_yr, prev_prev_q = (prev_yr - 1, 4) if prev_q == 1 else (prev_yr, prev_q - 1)
+
+        db.add_all([
+            ProductMonthlyStatsModel(
+                product_id=eu_fig.id,
+                year=prev_prev_yr,
+                month=encode_quarter_month(prev_prev_q),
+                source_type=QUARTERLY_SOURCE_TYPE,
+                avg_price=105.0,
+                median_price=105.0,
+                min_price=100.0,
+                max_price=110.0,
+                std_dev_price=2.0,
+                p25_price=102.0,
+                p75_price=108.0,
+                offers_count=3,
+            ),
+            ProductMonthlyStatsModel(
+                product_id=eu_fig.id,
+                year=prev_yr,
+                month=encode_quarter_month(prev_q),
+                source_type=QUARTERLY_SOURCE_TYPE,
+                avg_price=115.0,
+                median_price=115.0,
+                min_price=110.0,
+                max_price=120.0,
+                std_dev_price=2.0,
+                p25_price=112.0,
+                p75_price=118.0,
+                offers_count=4,
+            ),
+        ])
+        db.commit()
+
+        rec_stats = MaintenanceService.reconcile_historical_valuations(db)
+        assert rec_stats["products_updated"] >= 2
+
+        db.refresh(eu_fig)
+        db.refresh(us_only_fig)
+
+        # Figura europea con 0 ofertas hoy: conserva ~111.8 EUR (100% EU) y elimina los 51.58 EUR de US
+        assert eu_fig.avg_market_price > 105.0
+        # Figura sin datos EU: limpia el 51.58 EUR de US y ValuationService cae a retail_price (45.0 EUR)
+        assert us_only_fig.avg_market_price == 0.0
+        val_srv = ValuationService(db)
+        assert val_srv.get_consolidated_value(us_only_fig, "ES") == 45.0
+
+        eu_fig_id = eu_fig.id
+
+    resp = client.get(f"/api/products/{eu_fig_id}/valuation-history")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["active_offers_count"] == 0
+    assert data["valuation_source"] == "historical_memory"
+    assert data["current_weighted_price"] > 105.0
+    # El trimestre actual es foto arrastrada de prev_q (115 -> 115), luego variación = 0.0% (SIN -13.1% artificial!)
+    assert data["quarterly_change_pct"] == 0.0
+    assert data["series"][-1]["is_carried_forward"] is True
+    assert data["series"][-1]["weighted_price"] == 115.0
+    assert data["series"][-1]["period_label"] != "Actual"
+
+
+def test_empty_quarters_carry_forward_without_diluting_real_sales():
+    """
+    Red Team Test:
+    Si entre trimestres con ventas hay trimestres vacíos (0 ofertas), cada trimestre vacío
+    hereda el precio de la última foto trimestral previa (`offers_count = 0`, `is_carried_forward = True`),
+    no cae a 0 EUR y una oferta real posterior reemplaza correctamente la foto arrastrada.
+    """
+    now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+    t1_dt = datetime(2026, 2, 10, 12, 0, tzinfo=timezone.utc)  # 2026-T1
+    t3_dt = datetime(2026, 8, 10, 12, 0, tzinfo=timezone.utc)  # 2026-T3
+    # 2026-T2 y 2026-T4 tienen 0 ofertas
+
+    raw_rows = [
+        (101, 80.0, t1_dt, "Peer-to-Peer", False),
+        (102, 110.0, t3_dt, "Peer-to-Peer", False),
+    ]
+    snaps = compute_quarterly_snapshots_for_product(raw_rows, [], [], now=now)
+
+    assert sorted(snaps.keys()) == [(2026, 1), (2026, 2), (2026, 3), (2026, 4)]
+    assert snaps[(2026, 1)]["avg_price"] == 80.0 and snaps[(2026, 1)]["offers_count"] == 1
+    assert snaps[(2026, 1)]["is_carried_forward"] is False
+
+    # T2 vacío hereda foto de T1 (80 EUR) con offers_count=0
+    assert snaps[(2026, 2)]["avg_price"] == 80.0
+    assert snaps[(2026, 2)]["offers_count"] == 0
+    assert snaps[(2026, 2)]["is_carried_forward"] is True
+
+    # T3 sube con oferta real (110 EUR)
+    assert snaps[(2026, 3)]["avg_price"] == 110.0
+    assert snaps[(2026, 3)]["offers_count"] == 1
+    assert snaps[(2026, 3)]["is_carried_forward"] is False
+
+    # T4 vacío hereda foto de T3 (110 EUR) con offers_count=0
+    assert snaps[(2026, 4)]["avg_price"] == 110.0
+    assert snaps[(2026, 4)]["offers_count"] == 0
+    assert snaps[(2026, 4)]["is_carried_forward"] is True
+
