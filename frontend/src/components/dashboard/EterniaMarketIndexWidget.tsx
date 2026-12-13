@@ -16,6 +16,10 @@ interface WaveBreakdown {
     avg_market: number;
     revaluation_pct: number;
     period_change_pct?: number;
+    period_change_eur?: number;
+    period_high?: number;
+    period_low?: number;
+    historical_series?: HistoricalPoint[];
 }
 
 interface PortfolioMetrics {
@@ -53,6 +57,7 @@ interface EterniaMarketIndexWidgetProps {
 
 export const EterniaMarketIndexWidget: React.FC<EterniaMarketIndexWidgetProps> = ({ isIncognito = false }) => {
     const [period, setPeriod] = useState<string>('3M');
+    const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
     const activeUserId = localStorage.getItem('active_user_id') || '2';
     const { data = null, isLoading: loading } = useQuery<MarketIndexData>({
         queryKey: ['market-index', period, activeUserId],
@@ -75,7 +80,7 @@ export const EterniaMarketIndexWidget: React.FC<EterniaMarketIndexWidgetProps> =
     useEffect(() => {
         setHoverIndex(null);
         setHoverPoint(null);
-    }, [period]);
+    }, [period, selectedCategory]);
 
     // Sincronizar el viewBox del SVG con el tamaño real en píxeles de su contenedor para aprovechar el 100% de la caja
     useEffect(() => {
@@ -124,17 +129,28 @@ export const EterniaMarketIndexWidget: React.FC<EterniaMarketIndexWidgetProps> =
 
     if (!data) return null;
 
-    const isBullish = data.trend_direction === 'bullish';
-    const isBearish = data.trend_direction === 'bearish';
+    const activeWave = selectedCategory
+        ? (data.waves_breakdown.find((w) => w.category === selectedCategory) || null)
+        : null;
+
+    // Dimensiones dinámicas de la gráfica SVG (Global o Categoría seleccionada)
+    const series = (activeWave && activeWave.historical_series && activeWave.historical_series.length > 0)
+        ? activeWave.historical_series
+        : (data.historical_series || []);
+    const activeIndexValue = activeWave ? activeWave.avg_market : data.current_index_value;
+    const activeBaseMsrp = activeWave ? activeWave.avg_msrp : data.base_msrp_value;
+    const activeTrendPct = activeWave ? (activeWave.period_change_pct ?? data.trend_pct) : data.trend_pct;
+    const activeDirection = activeTrendPct >= 4.0 ? 'bullish' : activeTrendPct <= -4.0 ? 'bearish' : 'stable';
+
+    const isBullish = activeDirection === 'bullish';
+    const isBearish = activeDirection === 'bearish';
 
     const trendColor = isBullish ? 'text-emerald-400' : isBearish ? 'text-rose-400' : 'text-cyan-400';
     const badgeBg = isBullish ? 'bg-emerald-500/15 border-emerald-500/30' : isBearish ? 'bg-rose-500/15 border-rose-500/30' : 'bg-cyan-500/15 border-cyan-500/30';
 
-    // Dimensiones dinámicas de la gráfica SVG (100% del ancho y alto útil de su caja)
-    const series = data.historical_series || [];
     const values = series.map((s) => s.index_value);
-    const rawMin = values.length > 0 ? Math.min(...values) : data.base_msrp_value * 0.9;
-    const rawMax = values.length > 0 ? Math.max(...values) : data.base_msrp_value * 1.1;
+    const rawMin = values.length > 0 ? Math.min(...values) : activeBaseMsrp * 0.9;
+    const rawMax = values.length > 0 ? Math.max(...values) : activeBaseMsrp * 1.1;
     const spread = Math.max(0.6, rawMax - rawMin);
     const minVal = Math.max(0, rawMin - spread * 0.12);
     const maxVal = rawMax + spread * 0.12;
@@ -224,8 +240,8 @@ export const EterniaMarketIndexWidget: React.FC<EterniaMarketIndexWidgetProps> =
     };
 
     const port = data.portfolio_metrics;
-    const periodHigh = data.period_high ?? rawMax;
-    const periodLow = data.period_low ?? rawMin;
+    const periodHigh = activeWave ? (activeWave.period_high ?? rawMax) : (data.period_high ?? rawMax);
+    const periodLow = activeWave ? (activeWave.period_low ?? rawMin) : (data.period_low ?? rawMin);
 
     return (
         <div className={`bg-gradient-to-br from-slate-900/90 via-slate-950 to-black border border-slate-800/80 rounded-2xl md:rounded-3xl p-4 sm:p-6 mb-6 shadow-2xl backdrop-blur-md tabular-nums ${isIncognito ? 'mode-incognito' : ''}`}>
@@ -238,15 +254,15 @@ export const EterniaMarketIndexWidget: React.FC<EterniaMarketIndexWidgetProps> =
                     <div>
                         <div className="flex items-center gap-2 flex-wrap">
                             <h3 className="text-base sm:text-lg font-black text-white tracking-wide uppercase font-cinzel">
-                                Índice Bursátil MOTU (EMI)
+                                Índice Bursátil MOTU (EMI){activeWave ? ` · ${activeWave.category}` : ''}
                             </h3>
                             <span className={`text-xs px-2.5 py-0.5 rounded-full border font-mono font-bold flex items-center gap-1 ${badgeBg} ${trendColor}`}>
                                 {isBullish ? <TrendingUp className="h-3.5 w-3.5" /> : isBearish ? <TrendingDown className="h-3.5 w-3.5" /> : null}
-                                {data.trend_pct >= 0 ? '+' : ''}{data.trend_pct}% ({period})
+                                {activeTrendPct >= 0 ? '+' : ''}{activeTrendPct}% ({period})
                             </span>
                         </div>
                         <p className="text-xs text-slate-400 font-medium">
-                            Cotización ponderada por recencia (EMA) y volumen · {periodLabelsMap[period] || period}
+                            Cotización ponderada (fotos trimestrales + EMA reciente) · {activeWave ? `${activeWave.figures_count} figuras en ${activeWave.category}` : (periodLabelsMap[period] || period)}
                         </p>
                     </div>
                 </div>
@@ -275,18 +291,18 @@ export const EterniaMarketIndexWidget: React.FC<EterniaMarketIndexWidgetProps> =
                 <div className="bg-slate-950/70 border border-slate-800/80 rounded-xl p-3.5 flex items-center justify-between">
                     <div>
                         <span className="text-[10px] font-black uppercase tracking-widest text-slate-400 block mb-0.5">
-                            Cotización Media Actual ({period})
+                            {activeWave ? `Media ${activeWave.category} (${period})` : `Cotización Media Actual (${period})`}
                         </span>
                         <div className="flex items-baseline gap-2">
-                            <span className="text-xl font-black text-white blur-incognito">{data.current_index_value.toFixed(2)} €</span>
-                            <span className="text-[11px] font-bold text-slate-500 line-through blur-incognito">PVP {data.base_msrp_value.toFixed(2)}€</span>
+                            <span className="text-xl font-black text-white blur-incognito">{activeIndexValue.toFixed(2)} €</span>
+                            <span className="text-[11px] font-bold text-slate-500 line-through blur-incognito">PVP {activeBaseMsrp.toFixed(2)}€</span>
                         </div>
                         <div className="text-[10px] text-slate-500 font-mono mt-0.5 blur-incognito">
                             Mín {periodLow.toFixed(2)}€ · Máx {periodHigh.toFixed(2)}€
                         </div>
                     </div>
                     <div className={`px-2 py-1 rounded-lg text-xs font-mono font-bold blur-incognito ${trendColor} ${badgeBg}`}>
-                        {data.trend_pct >= 0 ? '+' : ''}{data.trend_pct}%
+                        {activeTrendPct >= 0 ? '+' : ''}{activeTrendPct}%
                     </div>
                 </div>
 
@@ -442,24 +458,52 @@ export const EterniaMarketIndexWidget: React.FC<EterniaMarketIndexWidgetProps> =
                 )}
             </div>
 
-            {/* Desglose Cuantitativo por Waves (Carrusel Horizontal Táctil) */}
+            {/* Desglose Cuantitativo por Waves (Carrusel Horizontal Interactivo: Global + Categoría) */}
             <div className="space-y-2">
-                <div className="flex items-center justify-between text-[11px] font-black uppercase tracking-widest text-slate-400">
+                <div className="flex items-center justify-between text-[11px] font-black uppercase tracking-widest text-slate-400 gap-2 flex-wrap">
                     <span className="flex items-center gap-1.5">
                         <Award className="h-3.5 w-3.5 text-cyan-400" />
-                        Desglose de Cotización por Subcategorías & Waves
+                        Desglose de Cotización por Subcategorías &amp; Waves
                     </span>
-                    <span className="text-[9px] text-slate-500">MSRP vs Fair Market Value ({period})</span>
+                    <span className="text-[9px] text-slate-500">Pulsa una categoría para ver su curva ({period})</span>
                 </div>
 
-                <div className="flex items-center gap-2.5 overflow-x-auto pb-2 custom-scrollbar">
+                <div className="flex items-stretch gap-2.5 overflow-x-auto pb-2 custom-scrollbar">
+                    <button
+                        type="button"
+                        onClick={() => setSelectedCategory(null)}
+                        className={`flex-shrink-0 text-left rounded-xl p-3 min-w-[140px] min-h-[44px] border transition-all cursor-pointer ${
+                            !activeWave
+                                ? 'bg-cyan-500/15 border-cyan-400/60 shadow-[0_0_14px_rgba(6,182,212,0.2)]'
+                                : 'bg-slate-950/80 border-slate-800/80 hover:border-cyan-500/30'
+                        }`}
+                    >
+                        <div className="text-[11px] font-black text-cyan-300 truncate mb-1">
+                            Global (Catálogo)
+                        </div>
+                        <div className="flex items-baseline justify-between gap-1 mb-1">
+                            <span className="font-black text-white text-sm blur-incognito">{data.current_index_value.toFixed(2)} €</span>
+                            <span className="text-[10px] font-bold text-slate-500 blur-incognito">PVP {data.base_msrp_value.toFixed(2)}€</span>
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-400 blur-incognito">
+                            Var. {period}: {data.trend_pct >= 0 ? '+' : ''}{data.trend_pct}%
+                        </div>
+                    </button>
+
                     {data.waves_breakdown.map((w) => {
                         const isPos = w.revaluation_pct >= 0;
+                        const isSelected = activeWave?.category === w.category;
                         const hasPeriodDelta = w.period_change_pct !== undefined && Math.abs(w.period_change_pct) > 0.05;
                         return (
-                            <div
+                            <button
                                 key={w.category}
-                                className="flex-shrink-0 bg-slate-950/80 border border-slate-800/80 hover:border-cyan-500/30 rounded-xl p-3 min-w-[155px] sm:min-w-[175px] transition-all"
+                                type="button"
+                                onClick={() => setSelectedCategory(isSelected ? null : w.category)}
+                                className={`flex-shrink-0 text-left rounded-xl p-3 min-w-[155px] sm:min-w-[175px] min-h-[44px] border transition-all cursor-pointer ${
+                                    isSelected
+                                        ? 'bg-cyan-500/15 border-cyan-400/60 shadow-[0_0_14px_rgba(6,182,212,0.2)]'
+                                        : 'bg-slate-950/80 border-slate-800/80 hover:border-cyan-500/30'
+                                }`}
                             >
                                 <div className="text-[11px] font-black text-slate-200 truncate mb-1" title={w.category}>
                                     {w.category}
@@ -484,7 +528,7 @@ export const EterniaMarketIndexWidget: React.FC<EterniaMarketIndexWidgetProps> =
                                         </span>
                                     </div>
                                 )}
-                            </div>
+                            </button>
                         );
                     })}
                 </div>

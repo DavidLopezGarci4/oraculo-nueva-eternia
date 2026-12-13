@@ -12,7 +12,6 @@ import {
     Star,
     ShoppingCart,
     Sparkles,
-    Download,
     Database,
     RefreshCw,
     Settings,
@@ -21,8 +20,7 @@ import {
     ArrowUp,
     ArrowDown,
     PenTool,
-    Cpu,
-    FileSpreadsheet
+    Cpu
 } from 'lucide-react';
 import PowerSwordLoader from '../components/ui/PowerSwordLoader';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -33,7 +31,7 @@ import { MOTUImage } from '../components/ui/MOTUImage';
 import CollectionItemDetailModal from '../components/CollectionItemDetailModal';
 import { FoilTiltCard } from '../components/ui/FoilTiltCard';
 import { useGrayskullRitual } from '../context/GrayskullRitualContext';
-import { updateProduct, exportCollectionExcel, exportCollectionExcelVintage, exportCollectionSqlite, isUserAdmin } from '../api/admin';
+import { updateProduct, exportCollectionSqlite, isUserAdmin } from '../api/admin';
 import type { Hero } from '../api/admin';
 
 const getAdjustedStats = (product: Product, isOwned: boolean) => {
@@ -99,23 +97,15 @@ const Collection: React.FC<CollectionProps> = ({ searchQuery = "", isVintageOnly
     const activeUserId = user?.id ?? (Number.isFinite(storedUserId) && storedUserId > 0 ? storedUserId : 2);
     const activeUsername = user?.username;
     const isAdmin = isUserAdmin(user);
-    const [exportingKind, setExportingKind] = useState<'modern' | 'vintage' | 'sqlite' | null>(null);
-    const [includePersonalColumns, setIncludePersonalColumns] = useState<boolean>(false);
+    const [exportingSqlite, setExportingSqlite] = useState<boolean>(false);
     const [exportFeedback, setExportFeedback] = useState<{ ok: boolean; message: string } | null>(null);
 
-    const handlePersonalExport = async (kind: 'modern' | 'vintage' | 'sqlite') => {
-        if (exportingKind) return;
-        setExportingKind(kind);
+    const handleSqliteExport = async () => {
+        if (exportingSqlite) return;
+        setExportingSqlite(true);
         setExportFeedback(null);
         try {
-            let filename = '';
-            if (kind === 'modern') {
-                filename = await exportCollectionExcel(activeUserId, activeUsername, includePersonalColumns);
-            } else if (kind === 'vintage') {
-                filename = await exportCollectionExcelVintage(activeUserId, activeUsername, includePersonalColumns);
-            } else {
-                filename = await exportCollectionSqlite(activeUserId, activeUsername);
-            }
+            const filename = await exportCollectionSqlite(activeUserId, activeUsername);
             setExportFeedback({ ok: true, message: `Lista descargada: ${filename}` });
             window.setTimeout(() => {
                 setExportFeedback((prev) => (prev?.message.includes(filename) ? null : prev));
@@ -124,7 +114,7 @@ const Collection: React.FC<CollectionProps> = ({ searchQuery = "", isVintageOnly
             console.error('Export error:', error);
             setExportFeedback({ ok: false, message: 'No se pudo generar el archivo. Reintenta en unos segundos.' });
         } finally {
-            setExportingKind(null);
+            setExportingSqlite(false);
         }
     };
 
@@ -297,65 +287,17 @@ const Collection: React.FC<CollectionProps> = ({ searchQuery = "", isVintageOnly
                         </p>
                     </div>
 
-                    {/* Export Buttons Dock: Descarga personal por usuario desde su Fortaleza */}
+                    {/* Export Dock: Copia portátil SQLite desde Fortaleza (los Excel están en Orbe de Grayskull) */}
                     <div className="flex flex-col gap-1.5 mt-1.5">
                         <div className="flex flex-wrap items-center gap-2">
                             <button
                                 type="button"
-                                disabled={exportingKind !== null}
-                                onClick={() => handlePersonalExport(isVintageOnly ? 'vintage' : 'modern')}
-                                title={
-                                    isVintageOnly
-                                        ? `Descargar lista Excel Vintage actualizada de ${activeUsername || 'tu Fortaleza'}`
-                                        : `Descargar lista Excel Nueva Eternia actualizada de ${activeUsername || 'tu Fortaleza'}`
-                                }
-                                className={`min-h-[36px] flex items-center gap-2 px-3.5 py-2 rounded-xl border text-[10px] font-black uppercase tracking-wider transition-all shadow-md cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
-                                    isVintageOnly
-                                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/35 hover:bg-amber-500 hover:text-black'
-                                        : 'bg-green-500/15 text-green-300 border-green-500/35 hover:bg-green-500 hover:text-white'
-                                }`}
-                            >
-                                {exportingKind === (isVintageOnly ? 'vintage' : 'modern') ? (
-                                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                    <FileSpreadsheet className="h-3.5 w-3.5" />
-                                )}
-                                <span>
-                                    {exportingKind === (isVintageOnly ? 'vintage' : 'modern')
-                                        ? 'Generando Excel...'
-                                        : isVintageOnly
-                                        ? `Descargar Mi Lista Excel Vintage${activeUsername ? ` (${activeUsername})` : ''}`
-                                        : `Descargar Mi Lista Excel${activeUsername ? ` (${activeUsername})` : ''}`}
-                                </span>
-                            </button>
-
-                            <button
-                                type="button"
-                                disabled={exportingKind !== null}
-                                onClick={() => handlePersonalExport(isVintageOnly ? 'modern' : 'vintage')}
-                                title={
-                                    isVintageOnly
-                                        ? `Descargar también tu lista Excel de Nueva Eternia`
-                                        : `Descargar también tu lista Excel Vintage`
-                                }
-                                className="min-h-[36px] flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/[0.04] text-white/75 border border-white/10 text-[9px] font-black uppercase tracking-widest hover:bg-white/10 hover:text-white transition-all shadow-md cursor-pointer disabled:opacity-50 disabled:cursor-wait"
-                            >
-                                {exportingKind === (isVintageOnly ? 'modern' : 'vintage') ? (
-                                    <RefreshCw className="h-3 w-3 animate-spin" />
-                                ) : (
-                                    <Download className="h-3 w-3" />
-                                )}
-                                <span>{isVintageOnly ? 'Excel Nueva Eternia' : 'Excel Vintage'}</span>
-                            </button>
-
-                            <button
-                                type="button"
-                                disabled={exportingKind !== null}
-                                onClick={() => handlePersonalExport('sqlite')}
+                                disabled={exportingSqlite}
+                                onClick={handleSqliteExport}
                                 title="Descargar copia portátil SQLite de tu Fortaleza"
                                 className="min-h-[36px] flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 text-[9px] font-black uppercase tracking-widest hover:bg-indigo-500 hover:text-white transition-all shadow-md cursor-pointer disabled:opacity-50 disabled:cursor-wait"
                             >
-                                {exportingKind === 'sqlite' ? (
+                                {exportingSqlite ? (
                                     <RefreshCw className="h-3 w-3 animate-spin" />
                                 ) : (
                                     <Database className="h-3 w-3" />
@@ -363,21 +305,6 @@ const Collection: React.FC<CollectionProps> = ({ searchQuery = "", isVintageOnly
                                 <span>SQLite</span>
                             </button>
                         </div>
-
-                        <label
-                            className="inline-flex items-center gap-2 w-fit px-2.5 py-1.5 rounded-xl bg-white/[0.03] border border-white/10 hover:border-white/20 text-[10px] font-semibold text-white/75 hover:text-white cursor-pointer select-none transition-colors"
-                            title="Añade columnas de tu Fortaleza (Deseado, Precio Compra (EUR), Fecha Compra, Estado, Grading y Notas) al Excel descargado"
-                        >
-                            <input
-                                type="checkbox"
-                                checked={includePersonalColumns}
-                                onChange={(e) => setIncludePersonalColumns(e.target.checked)}
-                                className={`h-3.5 w-3.5 rounded border-white/20 bg-black/40 cursor-pointer ${
-                                    isVintageOnly ? 'accent-amber-500' : 'accent-brand-primary'
-                                }`}
-                            />
-                            <span>Incluir columnas personales (precio y fecha de compra, estado, grading, notas)</span>
-                        </label>
 
                         {exportFeedback && (
                             <div

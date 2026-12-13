@@ -155,8 +155,8 @@ export default function UsersTab({
                                             <button
                                                 onClick={() => handleExportExcelAdmin(hero.id, hero.username)}
                                                 disabled={Boolean(exportingExcelKey)}
-                                                title={`Bajar Excel Nueva Eternia de ${hero.username}`}
-                                                aria-label={`Bajar Excel Nueva Eternia de ${hero.username}`}
+                                                title={`Bajar Excel Origins de ${hero.username}`}
+                                                aria-label={`Bajar Excel Origins de ${hero.username}`}
                                                 className="h-7 w-7 rounded-lg bg-green-500/10 text-green-400 hover:bg-green-500 hover:text-white border border-green-500/20 flex items-center justify-center transition-all disabled:opacity-50 cursor-pointer"
                                             >
                                                 {exportingExcelKey === `modern-${hero.id}` ? (

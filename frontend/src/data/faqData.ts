@@ -51,7 +51,7 @@ export const FAQ_ITEMS: FaqItem[] = [
         category: 'fortaleza',
         question: '¿Cómo puedo exportar mi inventario a Excel o SQLite?',
         points: [
-            { label: 'Exportación a Excel', text: 'Pulsa el botón verde "Excel" en la cabecera de Mi Fortaleza para descargar una hoja de cálculo completa con nombres, estados, valoraciones y costes.' },
+            { label: 'Exportación a Excel', text: 'Pulsa "Excel Origins" o "Excel Vintage" en el panel principal de Orbe de Grayskull (y marca la casilla opcional si deseas incluir columnas personales como precio, fecha de compra, estado, grading y notas).' },
             { label: 'Bóveda Portátil SQLite', text: 'Pulsa el botón "SQLite" para generar un archivo .db portable estándar de tu inventario.' }
         ],
         tags: ['excel', 'sqlite', 'exportar', 'backup', 'descargar']
@@ -84,13 +84,13 @@ export const FAQ_ITEMS: FaqItem[] = [
     {
         id: 'catalogo-cronos',
         category: 'catalogo',
-        question: '¿Cómo utilizo el Comparador Cronos de precios?',
+        question: '¿Cómo funcionan las Fotos Trimestrales de precios y la Guía de Compra?',
         points: [
-            { label: 'Acceso', text: 'En la vista del Catálogo Maestro, selecciona la pestaña "Cronos" en la barra de sub-navegación.' },
-            { label: 'Comparación Dual', text: 'Selecciona dos figuras para comparar en un gráfico interactivo sus curvas históricas y diferenciales de mercado.' },
-            { label: 'Filtro de Tiendas', text: 'Activa o silencia tiendas específicas (Wallapop, Vinted, Smyths, eBay) para aislar datos.' }
+            { label: 'Gráfico Individual por Figura', text: 'Al abrir la ficha de cualquier figura en Catálogo, Subastas o Mi Fortaleza verás su curva histórica de Precio Medio Ponderado construida con fotos trimestrales (T1–T4) y la última cotización activa.' },
+            { label: 'Memoria Histórica en Figuras Escasas', text: 'Aunque desaparezcan las ofertas activas de una pieza rara, su valoración histórica y su Guía de Compra (percentil P25) se conservan y no vuelven al PVP original depreciado.' },
+            { label: 'Curva Global y por Categoría', text: 'En Orbe de Grayskull (EMI), pulsa cualquier tarjeta de subcategoría/Wave o "Global (Catálogo)" para visualizar la evolución agregada o por categoría.' }
         ],
-        tags: ['cronos', 'gráficos', 'histórico', 'comparar', 'tiendas']
+        tags: ['gráficos', 'histórico', 'trimestral', 'guía de compra', 'ponderado', 'categorías']
     },
 
     // 3. Telegram & Alertas

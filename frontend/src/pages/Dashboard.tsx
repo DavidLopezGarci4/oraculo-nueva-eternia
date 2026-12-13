@@ -12,12 +12,16 @@ import {
     Award,
     X,
     Layers,
-    Shield
+    Shield,
+    Download,
+    RefreshCw,
+    Check,
+    AlertCircle
 } from 'lucide-react';
 import { useCart } from '../context/CartContext';
 import OracleCart from '../components/cart/OracleCart';
 import { getDashboardStats, getTopDeals, getDashboardHistory, revertDashboardAction, getHallOfFame } from '../api/dashboard';
-import { unlinkOffer, relinkOffer, type Hero, isUserAdmin } from '../api/admin';
+import { unlinkOffer, relinkOffer, exportCollectionExcel, exportCollectionExcelVintage, type Hero, isUserAdmin } from '../api/admin';
 import PowerSwordLoader from '../components/ui/PowerSwordLoader';
 import axios from 'axios';
 import { formatDistanceToNow } from 'date-fns';
@@ -45,6 +49,34 @@ const COLORS = {
 const Dashboard: React.FC<DashboardProps> = ({ user, isIncognito = false }) => {
     const { addToCart } = useCart();
     const isAdmin = isUserAdmin(user);
+
+    const storedUserId = parseInt(localStorage.getItem('active_user_id') || '', 10);
+    const activeUserId = user?.id ?? (Number.isFinite(storedUserId) && storedUserId > 0 ? storedUserId : 2);
+    const activeUsername = user?.username;
+    const [exportingExcelKind, setExportingExcelKind] = React.useState<'modern' | 'vintage' | null>(null);
+    const [includePersonalColumns, setIncludePersonalColumns] = React.useState<boolean>(false);
+    const [exportFeedback, setExportFeedback] = React.useState<{ ok: boolean; message: string } | null>(null);
+
+    const handleExcelExport = async (kind: 'modern' | 'vintage') => {
+        if (exportingExcelKind) return;
+        setExportingExcelKind(kind);
+        setExportFeedback(null);
+        try {
+            const filename =
+                kind === 'modern'
+                    ? await exportCollectionExcel(activeUserId, activeUsername, includePersonalColumns)
+                    : await exportCollectionExcelVintage(activeUserId, activeUsername, includePersonalColumns);
+            setExportFeedback({ ok: true, message: `Lista descargada: ${filename}` });
+            window.setTimeout(() => {
+                setExportFeedback((prev) => (prev?.message.includes(filename) ? null : prev));
+            }, 6000);
+        } catch (error) {
+            console.error('Export error:', error);
+            setExportFeedback({ ok: false, message: 'No se pudo generar el archivo. Reintenta en unos segundos.' });
+        } finally {
+            setExportingExcelKind(null);
+        }
+    };
 
     const queryClient = useQueryClient();
     const [selectedRelinkId, setSelectedRelinkId] = React.useState<number | null>(null);
@@ -190,7 +222,7 @@ const Dashboard: React.FC<DashboardProps> = ({ user, isIncognito = false }) => {
                         className="w-full h-full object-cover blur-2xl scale-125"
                     />
                 </div>
-                <div className="relative flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                <div className="relative flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
                     <div className="flex flex-col gap-1">
                         <div className="flex items-center gap-2 text-brand-primary">
                             <Zap className="h-3 w-3" />
@@ -201,6 +233,71 @@ const Dashboard: React.FC<DashboardProps> = ({ user, isIncognito = false }) => {
                         <p className="max-w-xl text-[11px] md:text-sm text-white/65 font-medium">
                             Bienvenido al Orbe de Grayskull, <span className="text-white font-bold">{user?.username || (isAdmin ? 'Maestro' : 'Guardián')}</span>. La inteligencia de Nueva Eternia converge.
                         </p>
+                    </div>
+
+                    <div className="flex flex-col lg:items-end gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <button
+                                type="button"
+                                disabled={exportingExcelKind !== null}
+                                onClick={() => handleExcelExport('modern')}
+                                title={`Descargar lista Excel Origins de ${activeUsername || 'tu colección'}`}
+                                className="min-h-[36px] flex items-center gap-2 px-3.5 py-2 rounded-xl border bg-emerald-500/15 text-emerald-300 border-emerald-500/35 hover:bg-emerald-500 hover:text-white text-[10px] font-black uppercase tracking-wider transition-all shadow-md cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+                            >
+                                {exportingExcelKind === 'modern' ? (
+                                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                    <Download className="h-3.5 w-3.5" />
+                                )}
+                                <span>{exportingExcelKind === 'modern' ? 'Generando...' : 'Excel Origins'}</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                disabled={exportingExcelKind !== null}
+                                onClick={() => handleExcelExport('vintage')}
+                                title={`Descargar lista Excel Vintage de ${activeUsername || 'tu colección'}`}
+                                className="group min-h-[36px] flex items-center gap-2 px-3.5 py-2 rounded-xl border bg-amber-500/15 text-amber-300 border-amber-500/35 hover:bg-amber-500 hover:text-black text-[10px] font-black uppercase tracking-wider transition-all shadow-md cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+                            >
+                                {exportingExcelKind === 'vintage' ? (
+                                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                    <Download className="h-3.5 w-3.5 text-amber-400 group-hover:text-black transition-colors" />
+                                )}
+                                <span>{exportingExcelKind === 'vintage' ? 'Generando...' : 'Excel Vintage'}</span>
+                            </button>
+                        </div>
+
+                        <label
+                            className="inline-flex items-center gap-2 w-fit px-2.5 py-1.5 rounded-xl bg-white/[0.03] border border-white/10 hover:border-white/20 text-[10px] font-semibold text-white/75 hover:text-white cursor-pointer select-none transition-colors"
+                            title="Añade columnas de tu Fortaleza (Deseado, Precio Compra (EUR), Fecha Compra, Estado, Grading y Notas) al Excel descargado"
+                        >
+                            <input
+                                type="checkbox"
+                                checked={includePersonalColumns}
+                                onChange={(e) => setIncludePersonalColumns(e.target.checked)}
+                                className="h-3.5 w-3.5 rounded border-white/20 bg-black/40 accent-brand-primary cursor-pointer"
+                            />
+                            <span>Incluir columnas personales (precio y fecha de compra, estado, grading, notas)</span>
+                        </label>
+
+                        {exportFeedback && (
+                            <div
+                                role="status"
+                                className={`inline-flex items-center gap-1.5 w-fit px-2.5 py-1 rounded-lg border text-[10px] font-mono font-bold ${
+                                    exportFeedback.ok
+                                        ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                                        : 'bg-red-500/10 border-red-500/25 text-red-300'
+                                }`}
+                            >
+                                {exportFeedback.ok ? (
+                                    <Check className="h-3 w-3 shrink-0" />
+                                ) : (
+                                    <AlertCircle className="h-3 w-3 shrink-0" />
+                                )}
+                                <span>{exportFeedback.message}</span>
+                            </div>
+                        )}
                     </div>
                 </div>
             </div>

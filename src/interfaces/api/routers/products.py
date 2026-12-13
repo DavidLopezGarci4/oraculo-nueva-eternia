@@ -16,8 +16,10 @@ from src.domain.models import (
     LogisticRuleModel,
     OfferModel,
     PendingMatchModel,
+    PriceHistoryModel,
     ProductLoreModel,
     ProductModel,
+    ProductMonthlyStatsModel,
     UserModel,
 )
 from src.infrastructure.database_cloud import SessionCloud
@@ -32,6 +34,7 @@ from src.interfaces.api.schemas import (
     ProductOfferOutput,
     MarketAnalyticsOutput,
     ProductPriceHistoryOutput,
+    ProductValuationHistoryOutput,
     VintageProductListingOutput,
     VintageMiscellaneousItemOutput,
 )
@@ -490,7 +493,7 @@ def get_product_price_history(product_id: int):
             .all()
         )
         for ms in monthly_stats:
-            if not ms.year or not ms.month:
+            if not ms.year or not ms.month or int(ms.month) < 1 or int(ms.month) > 12:
                 continue
             src = ms.source_type or "Retail"
             ym = (int(ms.year), int(ms.month))
@@ -521,6 +524,162 @@ def get_product_price_history(product_id: int):
 
         results.sort(key=lambda x: x["shop_name"])
         return results
+
+
+@router.get("/api/products/{product_id}/valuation-history", response_model=ProductValuationHistoryOutput)
+def get_product_valuation_history(product_id: int):
+    """
+    Devuelve la evolución individual de precios ponderados basada en fotos trimestrales
+    ("Quarterly-Weighted") + ventana reciente, junto a su apreciación/depreciación
+    y la Guía de Compra Recomendada (P25 y tope de mercado justo).
+    """
+    from datetime import timezone
+    from src.application.services.historical_valuation_service import compute_product_historical_metrics
+
+    with SessionCloud() as db:
+        product = db.query(ProductModel).filter(ProductModel.id == product_id).first()
+        if not product:
+            raise HTTPException(status_code=404, detail="Producto no encontrado")
+
+        offers = (
+            db.query(OfferModel)
+            .filter(OfferModel.product_id == product_id, OfferModel.price > 0)
+            .all()
+        )
+        history_rows = (
+            db.query(
+                PriceHistoryModel.offer_id,
+                PriceHistoryModel.price,
+                PriceHistoryModel.recorded_at,
+                OfferModel.source_type,
+                OfferModel.is_sold,
+            )
+            .join(OfferModel, PriceHistoryModel.offer_id == OfferModel.id)
+            .filter(OfferModel.product_id == product_id, PriceHistoryModel.price > 0)
+            .order_by(PriceHistoryModel.recorded_at.asc())
+            .all()
+        )
+        stats_rows = (
+            db.query(ProductMonthlyStatsModel)
+            .filter(ProductMonthlyStatsModel.product_id == product_id)
+            .order_by(ProductMonthlyStatsModel.year.asc(), ProductMonthlyStatsModel.month.asc())
+            .all()
+        )
+
+        now = datetime.now(timezone.utc)
+        metrics = compute_product_historical_metrics(
+            product,
+            offers,
+            stats_rows,
+            raw_history_rows=[
+                (r[0], float(r[1]), r[2], r[3] or "Retail", bool(r[4]))
+                for r in history_rows
+            ],
+            now=now,
+        )
+
+        launch_msrp = round(float(product.retail_price or 0.0), 2)
+        current_weighted = round(float(metrics["avg_market_price"] or 0.0), 2)
+        if current_weighted <= 0 and float(product.avg_market_price or 0.0) > 0:
+            current_weighted = round(float(product.avg_market_price), 2)
+
+        recommended_buy = round(float(metrics["p25_price"] or 0.0), 2)
+        if recommended_buy <= 0 and current_weighted > 0:
+            recommended_buy = round(current_weighted * 0.88, 2)
+        elif recommended_buy <= 0 and launch_msrp > 0:
+            recommended_buy = launch_msrp
+
+        fair_ceiling = current_weighted if current_weighted > 0 else recommended_buy
+
+        series = []
+        q_snaps = metrics.get("quarterly_snapshots") or {}
+        for yq in sorted(q_snaps.keys()):
+            snap = q_snaps[yq]
+            w_p = round(float(snap.get("avg_price") or 0.0), 2)
+            if w_p <= 0:
+                continue
+            p25_val = round(float(snap.get("p25_price") or w_p), 2)
+            min_v = round(float(snap.get("min_price") or w_p), 2)
+            max_v = round(float(snap.get("max_price") or w_p), 2)
+            series.append({
+                "period_label": snap["label"],
+                "date": snap["date"],
+                "weighted_price": w_p,
+                "buy_guide_p25": min(p25_val, w_p),
+                "min_price": min_v,
+                "max_price": max_v,
+                "samples_count": int(snap.get("offers_count") or 1),
+                "is_quarterly_snapshot": True,
+            })
+
+        historical_quarters_count = len(series)
+        today_iso = now.date().isoformat()
+        if current_weighted > 0:
+            need_current_point = (
+                not series
+                or abs(series[-1]["weighted_price"] - current_weighted) >= 0.01
+                or metrics["active_offers_count"] > 0
+            )
+            if need_current_point:
+                min_cur = round(min([float(o.price) for o in offers if o.is_available and o.price > 0], default=current_weighted), 2)
+                max_cur = round(max([float(o.price) for o in offers if o.is_available and o.price > 0], default=current_weighted), 2)
+                series.append({
+                    "period_label": "Actual",
+                    "date": today_iso,
+                    "weighted_price": current_weighted,
+                    "buy_guide_p25": min(recommended_buy, current_weighted) if recommended_buy > 0 else round(current_weighted * 0.88, 2),
+                    "min_price": min_cur,
+                    "max_price": max_cur,
+                    "samples_count": max(1, metrics["active_offers_count"]),
+                    "is_quarterly_snapshot": False,
+                })
+
+        app_eur = 0.0
+        app_pct = 0.0
+        if launch_msrp > 0 and current_weighted > 0:
+            app_eur = round(current_weighted - launch_msrp, 2)
+            app_pct = round((app_eur / launch_msrp) * 100.0, 1)
+
+        q_change_pct = 0.0
+        if len(series) >= 2:
+            prev_pt = series[-2]
+            if prev_pt["weighted_price"] > 0 and current_weighted > 0:
+                q_change_pct = round(
+                    ((current_weighted - prev_pt["weighted_price"]) / prev_pt["weighted_price"]) * 100.0,
+                    1,
+                )
+
+        source = metrics["valuation_source"]
+        if current_weighted <= 0 and launch_msrp > 0:
+            source = "launch_msrp"
+
+        confidence_map = {
+            "historical_memory": "Memoria histórica trimestral (sin ofertas activas hoy)",
+            "historical_blend": "Pulso activo + memoria histórica trimestral",
+            "active_market": "Mercado activo ponderado reciente",
+            "us_benchmark": "Referencia mercado internacional (US)",
+            "launch_msrp": "Sin historial de mercado (PVP de salida)",
+            "unpriced": "Sin datos de precio registrados",
+        }
+
+        return {
+            "product_id": product.id,
+            "product_name": product.name,
+            "sub_category": product.sub_category,
+            "is_vintage": bool(product.is_vintage),
+            "launch_msrp": launch_msrp,
+            "current_weighted_price": current_weighted,
+            "recommended_buy_price": recommended_buy,
+            "fair_ceiling_price": fair_ceiling,
+            "appreciation_vs_msrp_eur": app_eur,
+            "appreciation_vs_msrp_pct": app_pct,
+            "quarterly_change_pct": q_change_pct,
+            "active_offers_count": int(metrics["active_offers_count"]),
+            "historical_quarters_count": historical_quarters_count,
+            "valuation_source": source,
+            "confidence_label": confidence_map.get(source, "Mercado ponderado"),
+            "series": series,
+        }
 
 
 @router.get("/api/products/shops", response_model=List[str])

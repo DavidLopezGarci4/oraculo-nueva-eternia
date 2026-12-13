@@ -1,6 +1,11 @@
+import statistics
 from sqlalchemy.orm import Session, contains_eager
 from src.domain.models import OfferModel, ProductModel, LogisticRuleModel
 from src.application.services.logistics_service import LogisticsService
+from src.application.services.historical_valuation_service import (
+    deduplicate_offers,
+    tukey_filter_weighted,
+)
 import logging
 
 logger = logging.getLogger("ValuationService")
@@ -35,10 +40,14 @@ class ValuationService:
         for o in offers:
             self.preloaded_offers.setdefault(o.product_id, []).append(o)
 
-    def _compute_best_landed_by_channel(
+    def _compute_offer_landed_metrics(
         self, product: ProductModel, user_location: str = "ES"
-    ) -> tuple[float | None, float | None]:
-        """Single pass over a product's active offers returning (best_retail_landed, best_p2p_landed)."""
+    ) -> tuple[float | None, float | None, float]:
+        """
+        Single pass over a product's active offers returning:
+        (best_retail_landed, best_p2p_landed, robust_active_median_landed).
+        Zero extra SQL queries when preloaded.
+        """
         best_retail_landed = None
         best_p2p_landed = None
 
@@ -54,12 +63,20 @@ class ValuationService:
             )
             self.preloaded_offers[product.id] = product_offers
 
-        for o in product_offers:
+        deduped = deduplicate_offers(product_offers)
+        weighted_landed_samples: list[tuple[float, float]] = []
+
+        for o in deduped:
             if not o.price or o.price <= 0:
                 continue
-            landed = LogisticsService.optimized_get_landing_price(
-                o.price, o.shop_name, user_location, self.rules_map
+            landed = float(
+                LogisticsService.optimized_get_landing_price(
+                    o.price, o.shop_name, user_location, self.rules_map
+                )
             )
+            if landed <= 0:
+                continue
+            weighted_landed_samples.append((landed, 1.0))
             if o.source_type == "Retail":
                 if best_retail_landed is None or landed < best_retail_landed:
                     best_retail_landed = landed
@@ -67,16 +84,36 @@ class ValuationService:
                 if best_p2p_landed is None or landed < best_p2p_landed:
                     best_p2p_landed = landed
 
-        return best_retail_landed, best_p2p_landed
+        robust_median = 0.0
+        if weighted_landed_samples:
+            filtered = tukey_filter_weighted(weighted_landed_samples)
+            hist_ref = float(getattr(product, "avg_market_price", 0.0) or 0.0)
+            if len(filtered) < 4 and hist_ref > 0:
+                non_broken = [(p, w) for p, w in filtered if p >= 0.45 * hist_ref]
+                if non_broken:
+                    filtered = non_broken
+            robust_median = float(statistics.median(p for p, _ in filtered))
+
+        return best_retail_landed, best_p2p_landed, robust_median
+
+    def _compute_best_landed_by_channel(
+        self, product: ProductModel, user_location: str = "ES"
+    ) -> tuple[float | None, float | None]:
+        """Compat wrapper returning (best_retail_landed, best_p2p_landed)."""
+        best_r, best_p, _ = self._compute_offer_landed_metrics(product, user_location)
+        return best_r, best_p
 
     def get_product_valuation_pair(
         self, product: ProductModel, user_location: str = "ES"
     ) -> tuple[float, float]:
         """
         Single-pass computation returning (consolidated_value, pure_landed_value).
-        Avoids scanning offers twice per collection item.
+        - `pure_landed`: mínimo landed vivo actual (0.0 si no hay ofertas activas).
+        - `consolidated`: combina la mediana robusta de ofertas activas con la memoria
+          histórica ponderada (`avg_market_price`), y cuando la figura pierde todas sus
+          ofertas activas conserva su precio medio ponderado histórico sin caer al PVP original.
         """
-        best_retail_landed, best_p2p_landed = self._compute_best_landed_by_channel(
+        best_retail_landed, best_p2p_landed, robust_active_median = self._compute_offer_landed_metrics(
             product, user_location
         )
 
@@ -87,16 +124,24 @@ class ValuationService:
         else:
             pure_landed = 0.0
 
-        if pure_landed > 0:
-            consolidated = pure_landed
-        elif product.avg_market_price and product.avg_market_price > 0:
-            consolidated = product.avg_market_price
+        hist_weighted = float(getattr(product, "avg_market_price", 0.0) or 0.0)
+
+        if robust_active_median > 0 and hist_weighted > 0:
+            consolidated = round((0.65 * robust_active_median) + (0.35 * hist_weighted), 2)
+        elif robust_active_median > 0:
+            consolidated = round(robust_active_median, 2)
+        elif pure_landed > 0:
+            consolidated = round(pure_landed, 2)
+        elif hist_weighted > 0:
+            consolidated = round(hist_weighted, 2)
         elif product.avg_p2p_price and product.avg_p2p_price > 0:
-            consolidated = product.avg_p2p_price
+            consolidated = float(product.avg_p2p_price)
+        elif getattr(product, "avg_p2p_price_us", None) and product.avg_p2p_price_us > 0:
+            consolidated = float(product.avg_p2p_price_us)
         elif product.avg_retail_price and product.avg_retail_price > 0:
-            consolidated = product.avg_retail_price
+            consolidated = float(product.avg_retail_price)
         elif product.retail_price and product.retail_price > 0:
-            consolidated = product.retail_price
+            consolidated = float(product.retail_price)
         else:
             consolidated = 0.0
 

@@ -762,75 +762,47 @@ def merge_products_atomic(
     }
 
 
-def _apply_market_stats_from_offers(product: ProductModel, product_offers: List[OfferModel]) -> None:
-    retail_vals = [
-        float(o.price)
-        for o in product_offers
-        if o.source_type == "Retail" and o.is_available and o.price and o.price > 0
-    ]
-    retail_avg = round(sum(retail_vals) / len(retail_vals), 2) if retail_vals else 0.0
+def _apply_market_stats_from_offers(
+    product: ProductModel,
+    product_offers: List[OfferModel],
+    existing_stats: Optional[List[ProductMonthlyStatsModel]] = None,
+) -> None:
+    from src.application.services.historical_valuation_service import (
+        apply_computed_metrics_to_product,
+        compute_product_historical_metrics,
+    )
 
-    sold_p2p = [
-        float(o.price)
-        for o in product_offers
-        if o.source_type == "Peer-to-Peer" and o.is_sold and o.price and o.price > 0
-    ]
-    active_p2p = [
-        float(o.price)
-        for o in product_offers
-        if o.source_type == "Peer-to-Peer" and o.is_available and o.price and o.price > 0
-    ]
-    eu_vals = sold_p2p if sold_p2p else active_p2p
-    eu_avg = round(sum(eu_vals) / len(eu_vals), 2) if eu_vals else 0.0
-
-    eu_vals_sorted = sorted(eu_vals)
-    p2p_p25 = round(eu_vals_sorted[int(len(eu_vals_sorted) * 0.25)], 2) if eu_vals_sorted else 0.0
-
-    us_avg = float(product.avg_p2p_price_us or 0.0)
-
-    if eu_avg > 0 and us_avg > 0:
-        weighted_avg = (eu_avg * 0.8) + (us_avg * 0.2)
-        gap = ((eu_avg - us_avg) / us_avg) * 100.0
-    elif eu_avg > 0:
-        weighted_avg = eu_avg
-        gap = 0.0
-    elif us_avg > 0:
-        weighted_avg = us_avg
-        gap = 0.0
-    elif retail_avg > 0:
-        weighted_avg = retail_avg
-        gap = 0.0
-    else:
-        weighted_avg = 0.0
-        gap = 0.0
-
-    product.avg_retail_price = retail_avg
-    product.avg_p2p_price_eu = eu_avg
-    if p2p_p25 > 0:
-        product.p25_p2p_price = p2p_p25
-        product.p25_price = p2p_p25
-    product.market_gap = round(gap, 2)
-    product.avg_market_price = round(weighted_avg, 2)
-    product.avg_p2p_price = eu_avg
+    metrics = compute_product_historical_metrics(
+        product,
+        product_offers,
+        existing_stats or [],
+    )
+    apply_computed_metrics_to_product(product, metrics)
 
 
 def sync_product_market_stats_in_session(db: Session, product: ProductModel) -> None:
     """
     Computes Master Nexus segregated market metrics (Retail EU, P2P EU, P25, 80/20 EU/US
-    weighted `avg_market_price`, and `market_gap`) for a single product in the active session.
+    weighted `avg_market_price`, historical quarterly continuity, and `market_gap`)
+    for a single product in the active session.
     """
     active_or_sold_offers = (
         db.query(OfferModel)
         .filter(OfferModel.product_id == product.id, OfferModel.price > 0)
         .all()
     )
-    _apply_market_stats_from_offers(product, active_or_sold_offers)
+    existing_stats = (
+        db.query(ProductMonthlyStatsModel)
+        .filter(ProductMonthlyStatsModel.product_id == product.id)
+        .all()
+    )
+    _apply_market_stats_from_offers(product, active_or_sold_offers, existing_stats)
 
 
 def sync_products_market_stats_bulk(db: Session, products: Iterable[ProductModel]) -> int:
     """
-    O(1)-query bulk computation of Master Nexus segregated market metrics across many products.
-    Eliminates N+1 round-trips over remote PostgreSQL poolers.
+    O(1)-query bulk computation of Master Nexus segregated market metrics and historical
+    quarterly valuation continuity across many products.
     """
     prod_list = [p for p in products if p is not None and p.id is not None]
     if not prod_list:
@@ -838,6 +810,7 @@ def sync_products_market_stats_bulk(db: Session, products: Iterable[ProductModel
 
     pids = [p.id for p in prod_list]
     offers_by_pid: Dict[int, List[OfferModel]] = defaultdict(list)
+    stats_by_pid: Dict[int, List[ProductMonthlyStatsModel]] = defaultdict(list)
 
     chunk_size = 500
     for idx in range(0, len(pids), chunk_size):
@@ -848,9 +821,15 @@ def sync_products_market_stats_bulk(db: Session, products: Iterable[ProductModel
             .all()
         ):
             offers_by_pid[off.product_id].append(off)
+        for st in (
+            db.query(ProductMonthlyStatsModel)
+            .filter(ProductMonthlyStatsModel.product_id.in_(chunk))
+            .all()
+        ):
+            stats_by_pid[st.product_id].append(st)
 
     for p in prod_list:
-        _apply_market_stats_from_offers(p, offers_by_pid.get(p.id, []))
+        _apply_market_stats_from_offers(p, offers_by_pid.get(p.id, []), stats_by_pid.get(p.id, []))
 
     return len(prod_list)
 

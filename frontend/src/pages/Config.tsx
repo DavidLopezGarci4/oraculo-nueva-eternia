@@ -869,10 +869,10 @@ const Config: React.FC<ConfigProps> = ({ user, onUserUpdate, onIdentityChange })
         setExportingExcelKey(`modern-${userId}`);
         try {
             const filename = await exportCollectionExcel(userId, resolvedUsername, includePersonal);
-            alert(`📦 Bóveda Digital: Excel Nueva Eternia descargado (${filename}).`);
+            alert(`📦 Bóveda Digital: Excel Origins descargado (${filename}).`);
         } catch (error) {
             console.error('Error exporting excel:', error);
-            alert('❌ Error al exportar Excel Nueva Eternia.');
+            alert('❌ Error al exportar Excel Origins.');
         } finally {
             setExportingExcelKey(null);
         }

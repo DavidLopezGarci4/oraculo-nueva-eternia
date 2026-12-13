@@ -35,7 +35,7 @@
 * **Efecto Holográfico a 60 FPS:** Las tarjetas cuentan con inclinación 3D y reflejos foil acelerados por variables CSS directas en el navegador, garantizando máxima fluidez sin caídas de frames.
 
 ### ¿Cómo puedo exportar mi inventario?
-* **Exportación a Excel:** Pulsa el botón verde `📥 Excel` en la cabecera de Mi Fortaleza para descargar una hoja de cálculo con nombres, estados, valoraciones y costes.
+* **Exportación a Excel:** Pulsa `Excel Origins` o `Excel Vintage` en el panel principal de **Orbe de Grayskull** (con casilla opcional para incluir columnas personales de precio, fecha de compra, estado, grading y notas).
 * **Bóveda SQLite:** Pulsa el botón `🗄️ SQLite` para generar un volcado portátil en base de datos relacional estándar de tu inventario.
 
 ---
@@ -53,10 +53,10 @@
 * **Botón SET:** Ordena según el porcentaje de completitud de la sub-categoría a la que pertenece la pieza.
 * **Alternar Sentido:** Pulsa la flecha `↑` o `↓` para conmutar entre orden ascendente y descendente.
 
-### ¿Cómo utilizo el Comparador Cronos de precios?
-* **Acceso:** En la vista del Catálogo, selecciona la pestaña `Cronos` en la barra de sub-navegación.
-* **Comparación Dual:** Selecciona dos figuras para comparar en un gráfico de líneas sus evoluciones de precios y diferenciales de mercado.
-* **Filtrado por Tiendas:** Puedes activar o silenciar tiendas específicas (Wallapop, Vinted, Smyths, eBay) para aislar curvas de precios.
+### ¿Cómo funcionan las Fotos Trimestrales de precios y la Guía de Compra?
+* **Gráfico Individual por Figura:** Al abrir la ficha de cualquier figura en Nueva Eternia, Vintage, Subastas o Mi Fortaleza verás su evolución de **Precio Medio Ponderado** construida mediante fotos trimestrales (`YYYY-T1`..`T4`) más el pulso reciente.
+* **Memoria Histórica Persistente:** Si una figura escasa deja de tener ofertas activas, el sistema conserva su precio medio ponderado histórico, su apreciación respecto al PVP original y su **Guía de Compra (P25)** para evaluar futuras reapariciones.
+* **Índice Global y por Categoría (EMI):** En **Orbe de Grayskull**, puedes pulsar sobre **"Global (Catálogo)"** o sobre cualquiera de las subcategorías para aislar la curva de evolución correspondiente.
 
 ---
 

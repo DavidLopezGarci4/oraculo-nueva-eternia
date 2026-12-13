@@ -17,12 +17,8 @@ import { useCart } from '../context/CartContext';
 import { getCollection, toggleCollection } from '../api/collection';
 import type { Product } from '../api/collection';
 import { updateProduct, unlinkOffer, syncNexusVintage, getScrapersLogs, isUserAdmin, type Hero } from '../api/admin';
-import { format } from 'date-fns';
-import { es } from 'date-fns/locale';
-import { getProductPriceHistory, getUniqueShops } from '../api/products';
 import { indexedDbCache } from '../services/indexedDbCache';
 import PowerSwordLoader from '../components/ui/PowerSwordLoader';
-import CronosView from '../components/catalog/CronosView';
 import ProductDetailModal from '../components/catalog/ProductDetailModal';
 import EditProductModal from '../components/catalog/EditProductModal';
 import FullscreenImageModal from '../components/catalog/FullscreenImageModal';
@@ -47,13 +43,8 @@ const Catalog: React.FC<CatalogProps> = React.memo(({ searchQuery = "", isVintag
     const [sortBy, setSortBy] = React.useState<'name' | 'id' | 'offers' | 'completion'>('name');
     const [sortOrder, setSortOrder] = React.useState<'asc' | 'desc'>('asc');
 
-    // Cronos Standalone states
-    const [viewMode, setViewMode] = React.useState<'grid' | 'cronos' | 'wish'>('grid');
-    const [selectedCronosA, setSelectedCronosA] = React.useState<Product | null>(null);
-    const [selectedCronosB, setSelectedCronosB] = React.useState<Product | null>(null);
-    const [cronosSearchA, setCronosSearchA] = React.useState('');
-    const [cronosSearchB, setCronosSearchB] = React.useState('');
-    const [activeCronosShops, setActiveCronosShops] = React.useState<string[]>([]);
+    // View Mode states
+    const [viewMode, setViewMode] = React.useState<'grid' | 'wish'>('grid');
 
     // Vintage Sync Telemetry states
     const [showVintageSyncModal, setShowVintageSyncModal] = React.useState(false);
@@ -197,25 +188,6 @@ const Catalog: React.FC<CatalogProps> = React.memo(({ searchQuery = "", isVintag
             return response.data;
         },
         enabled: !!selectedProduct
-    });
-
-    // 5. Fetch de Histórico de Precios para Comparador Cronos
-    const { data: historyCronosA, isLoading: loadingCronosA } = useQuery({
-        queryKey: ['price-history-cronos-a', selectedCronosA?.id],
-        queryFn: () => selectedCronosA ? getProductPriceHistory(selectedCronosA.id) : null,
-        enabled: !!selectedCronosA && viewMode === 'cronos'
-    });
-
-    const { data: historyCronosB, isLoading: loadingCronosB } = useQuery({
-        queryKey: ['price-history-cronos-b', selectedCronosB?.id],
-        queryFn: () => selectedCronosB ? getProductPriceHistory(selectedCronosB.id) : null,
-        enabled: !!selectedCronosB && viewMode === 'cronos'
-    });
-
-    const { data: availableShops } = useQuery<string[]>({
-        queryKey: ['unique-shops'],
-        queryFn: getUniqueShops,
-        enabled: viewMode === 'cronos'
     });
 
     // 4. Mutación para alternar estado (Optimistic Updates)
@@ -403,147 +375,6 @@ const Catalog: React.FC<CatalogProps> = React.memo(({ searchQuery = "", isVintag
         return filtered;
     }, [products, deferredSearchQuery, selectedChips, selectedShopFilter, viewMode, sortBy, sortOrder, isOwned, isWished, subCatStats]);
 
-    const chartData = React.useMemo(() => {
-        if (!historyCronosA && !historyCronosB) return [];
-
-        const allowedShops = activeCronosShops.length > 0 ? activeCronosShops : (availableShops || []);
-
-        if (selectedCronosA && selectedCronosB) {
-            // Comparing both
-            const filtA = (historyCronosA || []).filter(s => allowedShops.includes(s.shop_name));
-            const filtB = (historyCronosB || []).filter(s => allowedShops.includes(s.shop_name));
-
-            const datesA = filtA.flatMap(s => s.history.map(h => h.date));
-            const datesB = filtB.flatMap(s => s.history.map(h => h.date));
-            const allDates = Array.from(new Set([...datesA, ...datesB])).sort();
-
-            return allDates.map(date => {
-                let bestA: number | null = null;
-                filtA.forEach(shop => {
-                    const pt = shop.history.find(h => h.date === date);
-                    if (pt && (bestA === null || pt.price < bestA)) {
-                        bestA = pt.price;
-                    }
-                });
-
-                let bestB: number | null = null;
-                filtB.forEach(shop => {
-                    const pt = shop.history.find(h => h.date === date);
-                    if (pt && (bestB === null || pt.price < bestB)) {
-                        bestB = pt.price;
-                    }
-                });
-
-                return {
-                    name: format(new Date(date), 'dd MMM', { locale: es }),
-                    fullDate: date,
-                    [selectedCronosA.name]: bestA,
-                    [selectedCronosB.name]: bestB
-                };
-            });
-        } else if (selectedCronosA) {
-            const filtA = (historyCronosA || []).filter(s => allowedShops.includes(s.shop_name));
-            const allDates = Array.from(new Set(filtA.flatMap(s => s.history.map(h => h.date)))).sort();
-
-            return allDates.map(date => {
-                const point: any = {
-                    name: format(new Date(date), 'dd MMM', { locale: es }),
-                    fullDate: date
-                };
-                filtA.forEach(shop => {
-                    const pt = shop.history.find(h => h.date === date);
-                    if (pt) {
-                        point[shop.shop_name] = pt.price;
-                    }
-                });
-                return point;
-            });
-        } else if (selectedCronosB) {
-            const filtB = (historyCronosB || []).filter(s => allowedShops.includes(s.shop_name));
-            const allDates = Array.from(new Set(filtB.flatMap(s => s.history.map(h => h.date)))).sort();
-
-            return allDates.map(date => {
-                const point: any = {
-                    name: format(new Date(date), 'dd MMM', { locale: es }),
-                    fullDate: date
-                };
-                filtB.forEach(shop => {
-                    const pt = shop.history.find(h => h.date === date);
-                    if (pt) {
-                        point[shop.shop_name] = pt.price;
-                    }
-                });
-                return point;
-            });
-        }
-        return [];
-    }, [historyCronosA, historyCronosB, selectedCronosA, selectedCronosB, activeCronosShops, availableShops]);
-
-    const chartLines = React.useMemo(() => {
-        if (selectedCronosA && selectedCronosB) {
-            return [
-                { key: selectedCronosA.name, color: '#0ea5e9' },
-                { key: selectedCronosB.name, color: '#8b5cf6' }
-            ];
-        } else if (selectedCronosA) {
-            const allowedShops = activeCronosShops.length > 0 ? activeCronosShops : (availableShops || []);
-            const filtA = (historyCronosA || []).filter(s => allowedShops.includes(s.shop_name));
-            return filtA.map((shop, idx) => {
-                const colors = ['#0ea5e9', '#ec4899', '#8b5cf6', '#10b981', '#f59e0b'];
-                return {
-                    key: shop.shop_name,
-                    color: colors[idx % colors.length]
-                };
-            });
-        } else if (selectedCronosB) {
-            const allowedShops = activeCronosShops.length > 0 ? activeCronosShops : (availableShops || []);
-            const filtB = (historyCronosB || []).filter(s => allowedShops.includes(s.shop_name));
-            return filtB.map((shop, idx) => {
-                const colors = ['#0ea5e9', '#ec4899', '#8b5cf6', '#10b981', '#f59e0b'];
-                return {
-                    key: shop.shop_name,
-                    color: colors[idx % colors.length]
-                };
-            });
-        }
-        return [];
-    }, [selectedCronosA, selectedCronosB, historyCronosA, historyCronosB, activeCronosShops, availableShops]);
-
-    const cronosStats = React.useMemo(() => {
-        const stats: { 
-            a?: { min: number; max: number; name: string };
-            b?: { min: number; max: number; name: string };
-        } = {};
-
-        const allowedShops = activeCronosShops.length > 0 ? activeCronosShops : (availableShops || []);
-
-        if (selectedCronosA && historyCronosA) {
-            const prices = historyCronosA
-                .filter(s => allowedShops.includes(s.shop_name))
-                .flatMap(s => s.history.map(h => h.price));
-            if (prices.length > 0) {
-                stats.a = {
-                    min: Math.min(...prices),
-                    max: Math.max(...prices),
-                    name: selectedCronosA.name
-                };
-            }
-        }
-        if (selectedCronosB && historyCronosB) {
-            const prices = historyCronosB
-                .filter(s => allowedShops.includes(s.shop_name))
-                .flatMap(s => s.history.map(h => h.price));
-            if (prices.length > 0) {
-                stats.b = {
-                    min: Math.min(...prices),
-                    max: Math.max(...prices),
-                    name: selectedCronosB.name
-                };
-            }
-        }
-        return stats;
-    }, [historyCronosA, historyCronosB, selectedCronosA, selectedCronosB, activeCronosShops, availableShops]);
-
     if (isLoadingProducts || isLoadingCollection) {
         return <PowerSwordLoader variant="fullScreen" text="Invocando el Catálogo Maestro..." isVintage={isVintageOnly} />;
     }
@@ -716,40 +547,9 @@ const Catalog: React.FC<CatalogProps> = React.memo(({ searchQuery = "", isVintag
                         </span>
                     )}
                 </button>
-                <button
-                    onClick={() => setViewMode('cronos')}
-                    className={`pb-3 text-xs font-black uppercase tracking-widest border-b-2 transition-all ${
-                        viewMode === 'cronos' 
-                            ? (isVintageOnly ? 'border-amber-500 text-white' : 'border-brand-primary text-white') 
-                            : 'border-transparent text-white/70 hover:text-white'
-                    }`}
-                >
-                    Evolución Cronos
-                </button>
             </div>
 
-            {viewMode === 'cronos' ? (
-                <CronosView
-                    selectedCronosA={selectedCronosA}
-                    setSelectedCronosA={setSelectedCronosA}
-                    cronosSearchA={cronosSearchA}
-                    setCronosSearchA={setCronosSearchA}
-                    selectedCronosB={selectedCronosB}
-                    setSelectedCronosB={setSelectedCronosB}
-                    cronosSearchB={cronosSearchB}
-                    setCronosSearchB={setCronosSearchB}
-                    products={products}
-                    availableShops={availableShops}
-                    activeCronosShops={activeCronosShops}
-                    setActiveCronosShops={setActiveCronosShops}
-                    cronosStats={cronosStats}
-                    loadingCronosA={loadingCronosA}
-                    loadingCronosB={loadingCronosB}
-                    chartData={chartData}
-                    chartLines={chartLines}
-                />
-            ) : (
-                <>
+            <>
                     {/* Quick-Chips de filtrado rápido */}
                     <div className="flex flex-wrap items-center gap-2 mb-6 bg-white/[0.02] border border-white/5 p-3 rounded-2xl backdrop-blur-md">
                         <span className="text-[10px] font-black uppercase tracking-widest text-white/50 mr-2 ml-1">Filtros Rápidos:</span>
@@ -835,7 +635,6 @@ const Catalog: React.FC<CatalogProps> = React.memo(({ searchQuery = "", isVintag
                 </div>
             )}
         </>
-    )}
 
             <ProductDetailModal
                 selectedProduct={selectedProduct}

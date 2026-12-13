@@ -21,6 +21,7 @@ import { Sparkles } from 'lucide-react';
 
 const TradingCardModal = lazy(() => import('./collection/TradingCardModal'));
 import { ProductLoreAccordion } from './lore/ProductLoreAccordion';
+import ProductValuationChart from './products/ProductValuationChart';
 
 
 interface CollectionItemDetailModalProps {
@@ -228,6 +229,13 @@ const CollectionItemDetailModal: React.FC<CollectionItemDetailModalProps> = ({ p
                                 )}
                             </div>
                         </div>
+
+                        {/* Evolución Histórica Ponderada & Guía de Compra */}
+                        <ProductValuationChart
+                            productId={product.id}
+                            isVintage={!!product.is_vintage}
+                            compact
+                        />
 
                         {/* Form Fields */}
                         <div className="space-y-3 md:space-y-6">

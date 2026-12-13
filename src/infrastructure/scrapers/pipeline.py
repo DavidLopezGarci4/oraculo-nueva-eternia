@@ -387,6 +387,7 @@ class ScrapingPipeline:
             if not missing_offers:
                 return
 
+            touched_products_by_id: dict[int, ProductModel] = {}
             for offer in missing_offers:
                 if offer.is_vintage or (offer.product and getattr(offer.product, "is_vintage", False)):
                     continue
@@ -399,6 +400,8 @@ class ScrapingPipeline:
                 
                 # Regla General (Vinted/Otros): Si desaparece de la búsqueda, ya no está disponible
                 offer.is_available = False
+                if offer.product is not None and offer.product.id is not None:
+                    touched_products_by_id[offer.product.id] = offer.product
                 logger.info(f"🌑 Sync: Oferta marcada como no disponible: {offer.url} ({offer.shop_name})")
                 
                 # Regla de Historial: Registrar que el ítem se vendió o no está disponible
@@ -416,8 +419,17 @@ class ScrapingPipeline:
                     }),
                 )
                 db.add(history)
+
+            if touched_products_by_id:
+                from src.application.services.catalog_consolidation_service import sync_products_market_stats_bulk
+                sync_products_market_stats_bulk(db, list(touched_products_by_id.values()))
             
             db.commit()
+            try:
+                from src.application.services.market_analytics_service import MarketAnalyticsService
+                MarketAnalyticsService.invalidate_market_index_cache()
+            except Exception:
+                pass
             logger.success(f"✔️ Sync: Finalizada sincronización de disponibilidad para {shop_names}.")
         except Exception as e:
             logger.error(f"❌ Error en sync_availability: {e}")
@@ -629,6 +641,7 @@ class ScrapingPipeline:
             logger.info(f"📊 Stats: {len(offers)} incoming | {len(existing_offers)} active links | {len(existing_pending_urls)} in Purgatory | {len(blocked_urls)} blocked")
 
             processed_urls_in_batch = set()
+            touched_products_by_id: dict[int, ProductModel] = {}
             new_items_count = 0
             price_updates_count = 0
             unchanged_count = 0
@@ -688,6 +701,8 @@ class ScrapingPipeline:
                         commit=False,
                         existing_offer=existing_offer,
                     )
+                    if existing_offer.product is not None and existing_offer.product.id is not None:
+                        touched_products_by_id[existing_offer.product.id] = existing_offer.product
                     continue
 
                 # c2. Check Miscellaneous Items (Update Logic)
@@ -852,6 +867,8 @@ class ScrapingPipeline:
                         "source_type": offer.get('source_type', 'Retail'),
                         "opportunity_score": opp_score
                     }, commit=False)
+                    if best_match_product.id is not None:
+                        touched_products_by_id[best_match_product.id] = best_match_product
                     
                     auditor.log_offer_event(
                         "SMART_MATCH", 
@@ -979,6 +996,9 @@ class ScrapingPipeline:
             
             # Limpieza global proactiva del purgatorio al finalizar la actualización
             clean_purgatory_globally(db)
+            if touched_products_by_id:
+                from src.application.services.catalog_consolidation_service import sync_products_market_stats_bulk
+                sync_products_market_stats_bulk(db, list(touched_products_by_id.values()))
             db.commit()
 
             try:

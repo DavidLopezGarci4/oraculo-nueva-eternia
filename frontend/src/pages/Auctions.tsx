@@ -1,7 +1,7 @@
 import React from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import axios from 'axios';
-import { Gavel, AlertCircle, Info, Plus, Check, ShoppingCart, ShoppingBasket, RefreshCw, Star, TrendingUp, History, Package, X, ExternalLink, ArrowUp, ArrowDown } from 'lucide-react';
+import { Gavel, AlertCircle, Info, Plus, Check, ShoppingCart, ShoppingBasket, RefreshCw, Star, History, Package, X, ExternalLink, ArrowUp, ArrowDown } from 'lucide-react';
 import { useCart } from '../context/CartContext';
 import PowerSwordLoader from '../components/ui/PowerSwordLoader';
 import { motion } from 'framer-motion';
@@ -9,8 +9,7 @@ import { getCollection, toggleCollection } from '../api/collection';
 import type { Product } from '../api/collection';
 import { formatDistanceToNow } from 'date-fns';
 import { es } from 'date-fns/locale';
-import { getProductPriceHistory } from '../api/products';
-import PriceHistoryChart from '../components/products/PriceHistoryChart';
+import ProductValuationChart from '../components/products/ProductValuationChart';
 import { unlinkOffer, type Hero, isUserAdmin } from '../api/admin';
 import { getOptimizedImageUrl } from '../utils/imageUtils';
 import { parseUtcDate } from '../utils/dateUtils';
@@ -104,13 +103,6 @@ const Auctions: React.FC<AuctionsProps> = ({ user }) => {
             return response.data.filter((o: any) => o.source_type === 'Peer-to-Peer');
         },
         enabled: !!selectedProduct
-    });
-
-    // 4. Histórico de precios
-    const { data: priceHistory, isLoading: isLoadingHistory } = useQuery({
-        queryKey: ['price-history', historyProductId],
-        queryFn: () => historyProductId ? getProductPriceHistory(historyProductId) : null,
-        enabled: !!historyProductId
     });
 
     const toggleMutation = useMutation({
@@ -426,8 +418,7 @@ const Auctions: React.FC<AuctionsProps> = ({ user }) => {
 
                                 {historyProductId === product.id && (
                                     <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} className="overflow-hidden space-y-3 mt-2">
-                                        <div className="flex items-center justify-between text-[8px] font-black uppercase tracking-widest text-amber-400 pt-2 px-1"><span className="flex items-center gap-1"><TrendingUp className="h-3 w-3" /> Evolución Subastas</span></div>
-                                        {isLoadingHistory ? <div className="h-20 flex items-center justify-center"><RefreshCw className="h-4 w-4 animate-spin text-amber-500/50" /></div> : priceHistory && priceHistory.length > 0 ? <PriceHistoryChart data={priceHistory} /> : <div className="p-4 text-[10px] font-bold text-center text-white/10 uppercase italic">Sin datos históricos</div>}
+                                        <ProductValuationChart productId={product.id} compact />
 
                                         {/* Quick Averages Grid */}
                                         <div className="grid grid-cols-2 gap-2 mt-2">
@@ -474,6 +465,7 @@ const Auctions: React.FC<AuctionsProps> = ({ user }) => {
 
                         <div className="flex-1 overflow-y-auto p-8 pt-4 custom-scrollbar">
                             <div className="space-y-4">
+                                <ProductValuationChart productId={selectedProduct.id} compact />
                                 <div className="flex items-center justify-between px-4"><h5 className="text-[10px] font-black uppercase tracking-[0.2em] text-white/20">Mercado Secundario (Wallapop/eBay)</h5></div>
                                 {isLoadingOffers ? (
                                     <div className="flex h-40 flex-col items-center justify-center gap-3">

@@ -302,8 +302,10 @@ def get_dashboard_hall_of_fame(
         vintage_items = []
 
         for item in items:
-            market_val = valuation_service.get_consolidated_value(item.product, user_location)
-            
+            base_market_val = valuation_service.get_consolidated_value(item.product, user_location)
+            cond_multiplier = valuation_service.get_condition_multiplier(item.condition, item.grading)
+            market_val = round(base_market_val * cond_multiplier, 2)
+
             user_paid = item.purchase_price or 0.0
             retail_val = item.product.retail_price or 0.0
             p2p_val = item.product.avg_p2p_price or item.product.avg_market_price or market_val

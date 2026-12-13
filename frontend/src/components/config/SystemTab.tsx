@@ -1066,7 +1066,7 @@ export default function SystemTab({
                                                 type="button"
                                                 onClick={() => handleDownloadPersonalExcel(false)}
                                                 disabled={Boolean(exportingExcelKey)}
-                                                title={`Descargar lista Excel Nueva Eternia de ${user?.username || 'David'}`}
+                                                title={`Descargar lista Excel Origins de ${user?.username || 'David'}`}
                                                 className={`w-full bg-emerald-500/15 hover:bg-emerald-500 text-emerald-300 hover:text-white border border-emerald-500/30 px-3 py-2.5 rounded-2xl text-[9px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${exportingExcelKey ? 'opacity-50 cursor-wait' : ''}`}
                                             >
                                                 {exportingExcelKey === `modern-${user?.id ?? 2}` ? (
@@ -1074,19 +1074,19 @@ export default function SystemTab({
                                                 ) : (
                                                     <Download className="h-3 w-3" />
                                                 )}
-                                                <span>Excel Nueva Eternia</span>
+                                                <span>Excel Origins</span>
                                             </button>
                                             <button
                                                 type="button"
                                                 onClick={() => handleDownloadPersonalExcel(true)}
                                                 disabled={Boolean(exportingExcelKey)}
                                                 title={`Descargar lista Excel Vintage de ${user?.username || 'David'}`}
-                                                className={`w-full bg-amber-500/15 hover:bg-amber-500 text-amber-300 hover:text-black border border-amber-500/30 px-3 py-2.5 rounded-2xl text-[9px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${exportingExcelKey ? 'opacity-50 cursor-wait' : ''}`}
+                                                className={`group w-full bg-amber-500/15 hover:bg-amber-500 text-amber-300 hover:text-black border border-amber-500/30 px-3 py-2.5 rounded-2xl text-[9px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer ${exportingExcelKey ? 'opacity-50 cursor-wait' : ''}`}
                                             >
                                                 {exportingExcelKey === `vintage-${user?.id ?? 2}` ? (
                                                     <RefreshCw className="h-3 w-3 animate-spin" />
                                                 ) : (
-                                                    <Download className="h-3 w-3" />
+                                                    <Download className="h-3 w-3 text-amber-400 group-hover:text-black transition-colors" />
                                                 )}
                                                 <span>Excel Vintage</span>
                                             </button>

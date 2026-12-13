@@ -17,6 +17,11 @@ from src.domain.models import (
     LogisticRuleModel,
 )
 from src.application.services.logistics_service import LogisticsService
+from src.application.services.historical_valuation_service import (
+    decode_quarter_month,
+    quarter_end_datetime,
+    quarter_from_month,
+)
 
 _MARKET_INDEX_CACHE_TTL = 300.0  # 5 minutes
 # period_key -> (expires_at, base_payload_dict, product_fmv_map)
@@ -57,9 +62,20 @@ class MarketAnalyticsService:
 
         for item in collection_items:
             raw_paid = getattr(item, "purchase_price", None)
-            paid = float(raw_paid) if (raw_paid and raw_paid > 0) else 0.0
+            paid = float(raw_paid) if (isinstance(raw_paid, (int, float)) and raw_paid > 0) else 0.0
             item_pid = getattr(item, "product_id", getattr(item, "id", 0))
-            val = product_fmv_map.get(item_pid, 24.99)
+            base_val = product_fmv_map.get(item_pid, 24.99)
+
+            cond = getattr(item, "condition", None)
+            grd = getattr(item, "grading", None)
+            if isinstance(cond, str):
+                cond_mults = {"MOC": 1.0, "NEW": 0.75, "LOOSE": 0.5}
+                base_mult = cond_mults.get(cond.upper(), 1.0)
+                grd_val = float(grd) if isinstance(grd, (int, float)) else 10.0
+                grade_factor = max(0.1, 1.0 - ((10.0 - grd_val) * 0.04))
+                val = round(base_val * base_mult * grade_factor, 2)
+            else:
+                val = base_val
 
             total_invested += paid
             total_current_val += val
@@ -201,18 +217,37 @@ class MarketAnalyticsService:
                     .all()
                 )
 
-            # Mapa mensual por producto: pid -> {(year, month): (price_est, offers_count)}
+            # Mapa mensual (1..12) y trimestral ("Quarterly-Weighted", 101..104) por producto
             prod_monthly_map: Dict[int, Dict[tuple, tuple]] = {}
-            latest_monthly_fallback: Dict[int, float] = {}
+            prod_quarterly_map: Dict[int, Dict[tuple, tuple]] = {}
+            latest_monthly_fallback: Dict[int, tuple[tuple[int, int], float]] = {}
             for mr in monthly_rows:
                 pid = mr.product_id
                 if pid not in product_ids or not mr.year or not mr.month:
                     continue
-                ym_key = (int(mr.year), int(mr.month))
+                yr_int = int(mr.year)
+                mo_int = int(mr.month)
                 rep_price = float(mr.median_price or mr.avg_price or 0.0)
                 if rep_price <= 0:
                     continue
                 cnt = max(1, int(mr.offers_count or 1))
+
+                q_dec = decode_quarter_month(mo_int)
+                if q_dec is not None:
+                    q_dt = quarter_end_datetime(yr_int, q_dec)
+                    if earliest_real_dt is None or q_dt < earliest_real_dt:
+                        earliest_real_dt = q_dt
+                    prod_quarterly_map.setdefault(pid, {})[(yr_int, q_dec)] = (rep_price, cnt)
+                    sort_key = (yr_int, q_dec * 3)
+                    prev_fb = latest_monthly_fallback.get(pid)
+                    if prev_fb is None or sort_key >= prev_fb[0]:
+                        latest_monthly_fallback[pid] = (sort_key, rep_price)
+                    continue
+
+                if mo_int < 1 or mo_int > 12:
+                    continue
+
+                ym_key = (yr_int, mo_int)
                 m_dt = datetime(ym_key[0], ym_key[1], 1, tzinfo=timezone.utc)
                 if earliest_real_dt is None or m_dt < earliest_real_dt:
                     earliest_real_dt = m_dt
@@ -224,7 +259,9 @@ class MarketAnalyticsService:
                     p_map[ym_key] = ((prev_p * prev_c + rep_price * cnt) / total_c, total_c)
                 else:
                     p_map[ym_key] = (rep_price, cnt)
-                latest_monthly_fallback[pid] = p_map[ym_key][0]
+                prev_fb = latest_monthly_fallback.get(pid)
+                if prev_fb is None or ym_key >= prev_fb[0]:
+                    latest_monthly_fallback[pid] = (ym_key, p_map[ym_key][0])
 
             # Cargar historial granular por producto (filtrado en SQL por ProductModel.is_vintage == False)
             try:
@@ -322,9 +359,13 @@ class MarketAnalyticsService:
                     total_w = sum(weights)
                     fmv = sum(p_val * w_val for p_val, w_val in zip(prices, weights)) / max(0.0001, total_w)
                 elif p.id in latest_monthly_fallback:
-                    fmv = latest_monthly_fallback[p.id]
+                    fmv = latest_monthly_fallback[p.id][1]
+                elif p.avg_market_price and p.avg_market_price > 0:
+                    fmv = float(p.avg_market_price)
+                elif p.p25_price and p.p25_price > 0:
+                    fmv = float(p.p25_price)
                 else:
-                    fmv = float(p.p25_price) if (p.p25_price and p.p25_price > 0) else (float(p.avg_market_price) if (p.avg_market_price and p.avg_market_price > 0) else msrp)
+                    fmv = msrp
 
                 product_fmv_map[p.id] = round(fmv, 2)
                 waves_breakdown[wave_key]["figures_count"] += 1
@@ -350,8 +391,13 @@ class MarketAnalyticsService:
             current_index = round(total_market_sum / max(1, total_count), 2)
             base_msrp = round(total_msrp_sum / max(1, total_count), 2)
 
-            # 4. Construir Anclas Reales por Producto (Mensual Compactado >6M + Diario Granular <=6M)
+            # 4. Construir Anclas Reales por Producto (Mensual/Trimestral Compactado >6M + Diario Granular <=6M)
             import statistics as py_stats
+
+            wave_pids: Dict[str, List[int]] = {}
+            for p in products:
+                wave_key = (p.sub_category or "Origins").strip()
+                wave_pids.setdefault(wave_key, []).append(p.id)
 
             prod_anchors: Dict[int, List[tuple]] = {}
             for p in products:
@@ -361,18 +407,29 @@ class MarketAnalyticsService:
                 # A) Anclas granulares diarias de PriceHistoryModel
                 daily_entries = prod_daily_map.get(pid, {})
                 granular_months = set()
+                granular_quarters = set()
                 for d_str, p_list in daily_entries.items():
                     dt_obj = datetime.strptime(d_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
                     granular_months.add((dt_obj.year, dt_obj.month))
+                    granular_quarters.add((dt_obj.year, quarter_from_month(dt_obj.month)))
                     med_p = float(py_stats.median(p_list))
                     anchors_dict[d_str] = (dt_obj, med_p, len(p_list))
 
-                # B) Anclas mensuales compactadas de ProductMonthlyStatsModel para meses sin detalle granular
+                # B1) Anclas mensuales compactadas de ProductMonthlyStatsModel (1..12) sin detalle granular
+                monthly_quarters_covered = set()
                 for (yr, mo), (m_price, m_cnt) in prod_monthly_map.get(pid, {}).items():
+                    monthly_quarters_covered.add((yr, quarter_from_month(mo)))
                     if (yr, mo) not in granular_months:
                         m_dt = datetime(yr, mo, 15, tzinfo=timezone.utc)
                         d_str = m_dt.strftime("%Y-%m-%d")
                         anchors_dict[d_str] = (m_dt, float(m_price), int(m_cnt))
+
+                # B2) Fotos trimestrales ("Quarterly-Weighted") cuando ese trimestre no tenga detalle diario ni mensual
+                for (yr, q_num), (q_price, q_cnt) in prod_quarterly_map.get(pid, {}).items():
+                    if (yr, q_num) not in granular_quarters and (yr, q_num) not in monthly_quarters_covered:
+                        q_dt = quarter_end_datetime(yr, q_num)
+                        d_str = q_dt.strftime("%Y-%m-%d")
+                        anchors_dict[d_str] = (q_dt, float(q_price), int(q_cnt))
 
                 sorted_anc = sorted(anchors_dict.values(), key=lambda x: x[0])
                 # Asegurar ancla final en `now` con el FMV actual
@@ -421,25 +478,31 @@ class MarketAnalyticsService:
             step_seconds = span_seconds / max(1, num_points)
 
             historical_series = []
+            wave_series_map: Dict[str, List[Dict[str, Any]]] = {wk: [] for wk in wave_pids}
+
             for i in range(num_points + 1):
                 pt_dt = effective_start + timedelta(seconds=i * step_seconds)
                 if i == num_points:
                     pt_dt = now
                 d_str = pt_dt.strftime("%Y-%m-%d")
                 ym_key = (pt_dt.year, pt_dt.month)
+                yq_key = (pt_dt.year, quarter_from_month(pt_dt.month))
 
-                basket_vals = [eval_product_at(p.id, pt_dt) for p in products]
-                idx_val = round(sum(basket_vals) / max(1, len(basket_vals)), 2)
-
-                # Volumen observado en torno al bucket
-                vol = 0
+                vals_at_pt = {p.id: eval_product_at(p.id, pt_dt) for p in products}
+                vols_at_pt: Dict[int, int] = {}
                 for p in products:
-                    if d_str in prod_daily_map.get(p.id, {}):
-                        vol += len(prod_daily_map[p.id][d_str])
-                    elif ym_key in prod_monthly_map.get(p.id, {}):
-                        vol += prod_monthly_map[p.id][ym_key][1]
-                if vol == 0:
-                    vol = len(prod_offers)
+                    pid = p.id
+                    if d_str in prod_daily_map.get(pid, {}):
+                        vols_at_pt[pid] = len(prod_daily_map[pid][d_str])
+                    elif ym_key in prod_monthly_map.get(pid, {}):
+                        vols_at_pt[pid] = prod_monthly_map[pid][ym_key][1]
+                    elif yq_key in prod_quarterly_map.get(pid, {}):
+                        vols_at_pt[pid] = prod_quarterly_map[pid][yq_key][1]
+                    else:
+                        vols_at_pt[pid] = 0
+
+                idx_val = round(sum(vals_at_pt.values()) / max(1, len(vals_at_pt)), 2)
+                vol = sum(vols_at_pt.values()) or len(prod_offers)
 
                 historical_series.append({
                     "date": d_str,
@@ -447,11 +510,22 @@ class MarketAnalyticsService:
                     "volume": vol
                 })
 
+                for wk, wpids in wave_pids.items():
+                    w_idx = round(sum(vals_at_pt[pid] for pid in wpids) / max(1, len(wpids)), 2)
+                    w_vol = sum(vols_at_pt[pid] for pid in wpids) or len(
+                        [pid for pid in wpids if pid in prod_offers]
+                    )
+                    wave_series_map[wk].append({
+                        "date": d_str,
+                        "index_value": w_idx,
+                        "volume": w_vol,
+                    })
+
             if historical_series:
                 historical_series[-1]["index_value"] = current_index
                 historical_series[-1]["date"] = now.strftime("%Y-%m-%d")
 
-            # Calcular variación por subcategoría dentro del periodo seleccionado
+            # Calcular variación y serie temporal por subcategoría dentro del periodo seleccionado
             for p in products:
                 wave_key = (p.sub_category or "Origins").strip()
                 waves_breakdown[wave_key].setdefault("_start_sum", 0.0)
@@ -460,6 +534,19 @@ class MarketAnalyticsService:
             for k, v in waves_breakdown.items():
                 cnt = max(1, v["figures_count"])
                 start_wave_avg = v.pop("_start_sum", v["avg_market"] * cnt) / cnt
+                w_series = wave_series_map.get(k, [])
+                if w_series:
+                    w_series[-1]["index_value"] = v["avg_market"]
+                    w_series[-1]["date"] = now.strftime("%Y-%m-%d")
+                    w_vals = [pt["index_value"] for pt in w_series]
+                    v["period_high"] = round(max(w_vals), 2)
+                    v["period_low"] = round(min(w_vals), 2)
+                    v["period_change_eur"] = round(v["avg_market"] - w_vals[0], 2)
+                else:
+                    v["period_high"] = v["avg_market"]
+                    v["period_low"] = v["avg_market"]
+                    v["period_change_eur"] = 0.0
+                v["historical_series"] = w_series
                 if start_wave_avg > 0:
                     v["period_change_pct"] = round(((v["avg_market"] - start_wave_avg) / start_wave_avg) * 100, 1)
 

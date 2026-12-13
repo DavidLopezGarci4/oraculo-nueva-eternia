@@ -621,6 +621,36 @@ class ProductPriceHistoryOutput(BaseModel):
     history: List[PriceHistoryPointOutput]
 
 
+class ValuationHistoryPointOutput(BaseModel):
+    period_label: str
+    date: str
+    weighted_price: float
+    buy_guide_p25: float
+    min_price: float
+    max_price: float
+    samples_count: int
+    is_quarterly_snapshot: bool
+
+
+class ProductValuationHistoryOutput(BaseModel):
+    product_id: int
+    product_name: str
+    sub_category: str | None = None
+    is_vintage: bool = False
+    launch_msrp: float = 0.0
+    current_weighted_price: float = 0.0
+    recommended_buy_price: float = 0.0
+    fair_ceiling_price: float = 0.0
+    appreciation_vs_msrp_eur: float = 0.0
+    appreciation_vs_msrp_pct: float = 0.0
+    quarterly_change_pct: float = 0.0
+    active_offers_count: int = 0
+    historical_quarters_count: int = 0
+    valuation_source: str = "unpriced"
+    confidence_label: str = ""
+    series: List[ValuationHistoryPointOutput] = []
+
+
 class VintageProductListingOutput(BaseModel):
     id: int
     name: str
