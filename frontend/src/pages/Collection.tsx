@@ -12,7 +12,6 @@ import {
     Star,
     ShoppingCart,
     Sparkles,
-    Database,
     RefreshCw,
     Settings,
     X,
@@ -31,7 +30,7 @@ import { MOTUImage } from '../components/ui/MOTUImage';
 import CollectionItemDetailModal from '../components/CollectionItemDetailModal';
 import { FoilTiltCard } from '../components/ui/FoilTiltCard';
 import { useGrayskullRitual } from '../context/GrayskullRitualContext';
-import { updateProduct, exportCollectionSqlite, isUserAdmin } from '../api/admin';
+import { updateProduct, isUserAdmin } from '../api/admin';
 import type { Hero } from '../api/admin';
 
 const getAdjustedStats = (product: Product, isOwned: boolean) => {
@@ -95,28 +94,7 @@ const Collection: React.FC<CollectionProps> = ({ searchQuery = "", isVintageOnly
     // Contexto de Autenticación (Fase 8.2): prioriza el héroe autenticado/activo recibido por sesión
     const storedUserId = parseInt(localStorage.getItem('active_user_id') || '', 10);
     const activeUserId = user?.id ?? (Number.isFinite(storedUserId) && storedUserId > 0 ? storedUserId : 2);
-    const activeUsername = user?.username;
     const isAdmin = isUserAdmin(user);
-    const [exportingSqlite, setExportingSqlite] = useState<boolean>(false);
-    const [exportFeedback, setExportFeedback] = useState<{ ok: boolean; message: string } | null>(null);
-
-    const handleSqliteExport = async () => {
-        if (exportingSqlite) return;
-        setExportingSqlite(true);
-        setExportFeedback(null);
-        try {
-            const filename = await exportCollectionSqlite(activeUserId, activeUsername);
-            setExportFeedback({ ok: true, message: `Lista descargada: ${filename}` });
-            window.setTimeout(() => {
-                setExportFeedback((prev) => (prev?.message.includes(filename) ? null : prev));
-            }, 6000);
-        } catch (error) {
-            console.error('Export error:', error);
-            setExportFeedback({ ok: false, message: 'No se pudo generar el archivo. Reintenta en unos segundos.' });
-        } finally {
-            setExportingSqlite(false);
-        }
-    };
 
     const updateMutation = useMutation({
         mutationFn: ({ id, data }: { id: number, data: any }) => updateProduct(id, data),
@@ -285,44 +263,6 @@ const Collection: React.FC<CollectionProps> = ({ searchQuery = "", isVintageOnly
                                 : 'Coleccionando no solo figuras, sino fragmentos de historia y valor en el tiempo.'
                             }
                         </p>
-                    </div>
-
-                    {/* Export Dock: Copia portátil SQLite desde Fortaleza (los Excel están en Orbe de Grayskull) */}
-                    <div className="flex flex-col gap-1.5 mt-1.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                            <button
-                                type="button"
-                                disabled={exportingSqlite}
-                                onClick={handleSqliteExport}
-                                title="Descargar copia portátil SQLite de tu Fortaleza"
-                                className="min-h-[36px] flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 text-[9px] font-black uppercase tracking-widest hover:bg-indigo-500 hover:text-white transition-all shadow-md cursor-pointer disabled:opacity-50 disabled:cursor-wait"
-                            >
-                                {exportingSqlite ? (
-                                    <RefreshCw className="h-3 w-3 animate-spin" />
-                                ) : (
-                                    <Database className="h-3 w-3" />
-                                )}
-                                <span>SQLite</span>
-                            </button>
-                        </div>
-
-                        {exportFeedback && (
-                            <div
-                                role="status"
-                                className={`inline-flex items-center gap-1.5 w-fit px-2.5 py-1 rounded-lg border text-[10px] font-mono font-bold ${
-                                    exportFeedback.ok
-                                        ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
-                                        : 'bg-red-500/10 border-red-500/25 text-red-300'
-                                }`}
-                            >
-                                {exportFeedback.ok ? (
-                                    <Check className="h-3 w-3 shrink-0" />
-                                ) : (
-                                    <AlertCircle className="h-3 w-3 shrink-0" />
-                                )}
-                                <span>{exportFeedback.message}</span>
-                            </div>
-                        )}
                     </div>
                 </div>
 

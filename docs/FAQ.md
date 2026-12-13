@@ -36,7 +36,7 @@
 
 ### ¿Cómo puedo exportar mi inventario?
 * **Exportación a Excel:** Pulsa `Excel Origins` o `Excel Vintage` en el panel principal de **Orbe de Grayskull** (con casilla opcional para incluir columnas personales de precio, fecha de compra, estado, grading y notas).
-* **Bóveda SQLite:** Pulsa el botón `🗄️ SQLite` para generar un volcado portátil en base de datos relacional estándar de tu inventario.
+* **Bóveda SQLite:** Desde **Configuración > Héroes**, pulsa el icono de base de datos junto al héroe deseado para generar un volcado portátil en base de datos relacional estándar de su inventario.
 
 ---
 

@@ -52,7 +52,7 @@ export const FAQ_ITEMS: FaqItem[] = [
         question: '¿Cómo puedo exportar mi inventario a Excel o SQLite?',
         points: [
             { label: 'Exportación a Excel', text: 'Pulsa "Excel Origins" o "Excel Vintage" en el panel principal de Orbe de Grayskull (y marca la casilla opcional si deseas incluir columnas personales como precio, fecha de compra, estado, grading y notas).' },
-            { label: 'Bóveda Portátil SQLite', text: 'Pulsa el botón "SQLite" para generar un archivo .db portable estándar de tu inventario.' }
+            { label: 'Bóveda Portátil SQLite', text: 'Desde Configuración > Héroes, pulsa el icono de base de datos junto al héroe correspondiente para generar un archivo .db portable estándar de su inventario.' }
         ],
         tags: ['excel', 'sqlite', 'exportar', 'backup', 'descargar']
     },
