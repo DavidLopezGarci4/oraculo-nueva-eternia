@@ -84,6 +84,12 @@ class Settings(BaseSettings):
     VINTED_SENTINEL_MIN_DELAY_MIN: int = 100
     VINTED_SENTINEL_MAX_DELAY_MIN: int = 120
 
+    # OCI Retail Scheduler (Fantasia Personajes 1x/día desde OCI)
+    OCI_FANTASIA_SCHEDULER_ENABLED: bool = True
+    OCI_FANTASIA_INTERVAL_HOURS: int = 24
+    OCI_FANTASIA_MIN_COOLDOWN_HOURS: int = 20
+    OCI_FANTASIA_SCHEDULER_FORCE: bool = False
+
     # AI Conversational Assistant (Phase 86)
     GEMINI_API_KEY: str | None = None
 

@@ -82,6 +82,11 @@ async def lifespan(app: FastAPI):
             from src.application.services.vinted_sentinel_service import vinted_sentinel
             vinted_sentinel.start()
 
+        # Iniciar Planificador Diario OCI para Fantasia Personajes (solo ENV=production / force)
+        from src.application.services.oci_retail_scheduler import oci_retail_scheduler
+        if oci_retail_scheduler.should_activate():
+            oci_retail_scheduler.start()
+
         # Auto-sembrado incremental idempotente de Lore Canónico (Fase 88/90):
         # SessionCloud es la fuente primaria; la replica a SQLite local es unidireccional y best-effort.
         try:
@@ -128,6 +133,9 @@ async def lifespan(app: FastAPI):
     if getattr(settings, "VINTED_SENTINEL_ENABLED", True):
         from src.application.services.vinted_sentinel_service import vinted_sentinel
         vinted_sentinel.stop()
+
+    from src.application.services.oci_retail_scheduler import oci_retail_scheduler
+    oci_retail_scheduler.stop()
 
     if hasattr(app.state, "telegram_task"):
         app.state.telegram_task.cancel()

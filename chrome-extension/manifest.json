@@ -1,8 +1,8 @@
 {
     "manifest_version": 3,
     "name": "El Oráculo de Nueva Eternia - Scanner",
-    "version": "1.0.0",
-    "description": "Detector de Reliquias MOTU para el Oráculo de Nueva Eternia",
+    "version": "1.1.0",
+    "description": "Detector pasivo multitienda MOTU para el Oráculo de Nueva Eternia (Wallapop, Vinted, eBay.es, SmythsToys y Fantasía Personajes)",
     "permissions": [
         "activeTab",
         "storage"
@@ -12,6 +12,10 @@
         "https://*.vinted.es/*",
         "https://*.vinted.fr/*",
         "https://*.vinted.com/*",
+        "https://*.ebay.es/*",
+        "https://*.ebay.com/*",
+        "https://*.smythstoys.com/*",
+        "https://*.fantasiapersonajes.es/*",
         "https://*/*",
         "http://localhost/*",
         "http://127.0.0.1/*"
@@ -32,7 +36,11 @@
                 "https://*.wallapop.com/*",
                 "https://*.vinted.es/*",
                 "https://*.vinted.fr/*",
-                "https://*.vinted.com/*"
+                "https://*.vinted.com/*",
+                "https://*.ebay.es/*",
+                "https://*.ebay.com/*",
+                "https://*.smythstoys.com/*",
+                "https://*.fantasiapersonajes.es/*"
             ],
             "js": [
                 "content.js"

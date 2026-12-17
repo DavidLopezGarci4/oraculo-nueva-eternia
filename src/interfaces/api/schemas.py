@@ -194,6 +194,9 @@ class WallapopProduct(BaseModel):
     price: float
     url: str
     imageUrl: str | None = None
+    shop_name: str | None = None
+    is_available: bool | None = None
+    currency: str = "EUR"
 
 
 class WallapopImportRequest(BaseModel):

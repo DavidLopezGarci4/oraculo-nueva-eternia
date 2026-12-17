@@ -6,7 +6,16 @@ from fastapi import APIRouter, Depends, HTTPException
 from loguru import logger
 
 from src.application.services.logistics_service import LogisticsService
-from src.domain.models import OfferModel, PendingMatchModel, ProductModel, UserModel, BlackcludedItemModel, VintageMiscellaneousModel, OfferHistoryModel
+from src.domain.models import (
+    OfferModel,
+    PendingMatchModel,
+    PriceHistoryModel,
+    ProductModel,
+    UserModel,
+    BlackcludedItemModel,
+    VintageMiscellaneousModel,
+    OfferHistoryModel,
+)
 from src.infrastructure.database_cloud import SessionCloud
 from src.interfaces.api.deps import (
     get_current_user,
@@ -114,6 +123,22 @@ def update_user_showcase(
         return {"status": "success", "is_public_showcase": user.is_public_showcase}
 
 
+def _resolve_extension_shop(raw_shop_name: str | None, url: str) -> tuple[str, str, str]:
+    """Resuelve (shop_name, source_type, sale_type) de forma determinista para la extensión multitienda."""
+    raw = (raw_shop_name or "").strip().lower()
+    u = (url or "").strip().lower()
+
+    if "smythstoys" in raw or "smythstoys" in u:
+        return "SmythsToys", "Retail", "Retail"
+    if "fantasia" in raw or "fantasiapersonajes" in u:
+        return "Fantasia Personajes", "Retail", "Retail"
+    if "ebay" in raw or "ebay." in u:
+        return "Ebay.es", "Peer-to-Peer", "Fixed_P2P"
+    if "vinted" in raw or "vinted." in u:
+        return "Vinted", "Peer-to-Peer", "Fixed_P2P"
+    return "Wallapop", "Peer-to-Peer", "Fixed_P2P"
+
+
 @router.post("/api/wallapop/import", dependencies=[Depends(verify_wallapop_import)])
 def import_wallapop_products(request: WallapopImportRequest):
     # Fase AAA-3d: la extensión de Chrome (chrome-extension/content.js) manda
@@ -122,100 +147,182 @@ def import_wallapop_products(request: WallapopImportRequest):
     # administrativo). La SPA (import manual por texto en Purgatory) sigue
     # funcionando igual, cae al flujo normal de verify_device.
     imported = 0
+    price_updated = 0
     skipped_irrelevant = 0
     from src.core.url_utils import normalize_url
     from src.core.vintage_utils import validate_motu_relevance
     from src.infrastructure.scrapers.pipeline import clean_purgatory_globally, check_is_vintage
-    
+
     # Normalize all incoming URLs first
     for p in request.products:
         if p.url:
             p.url = normalize_url(p.url)
-            
+
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+
     with SessionCloud() as db:
         # Global proactive cleanup before processing new ones
         clean_purgatory_globally(db)
-        
+
         urls = [p.url for p in request.products if p.url]
         if not urls:
-            return {"status": "success", "imported": 0, "skipped_irrelevant": 0, "total_received": 0}
+            return {
+                "status": "success",
+                "imported": 0,
+                "price_updated": 0,
+                "skipped_irrelevant": 0,
+                "total_received": 0,
+            }
 
-        active_urls = set(
-            x[0] for x in db.query(OfferModel.url).filter(OfferModel.url.in_(urls)).all()
-        )
+        active_offers_by_url = {
+            o.url: o
+            for o in db.query(OfferModel).filter(OfferModel.url.in_(urls)).all()
+        }
         blocked_urls = set(
             x[0] for x in db.query(BlackcludedItemModel.url).filter(BlackcludedItemModel.url.in_(urls)).all()
         )
         misc_urls = set(
             x[0] for x in db.query(VintageMiscellaneousModel.url).filter(VintageMiscellaneousModel.url.in_(urls)).all()
         )
-        purgatory_urls = set(
-            x[0] for x in db.query(PendingMatchModel.url).filter(PendingMatchModel.url.in_(urls)).all()
-        )
+        pending_by_url = {
+            pm.url: pm
+            for pm in db.query(PendingMatchModel).filter(PendingMatchModel.url.in_(urls)).all()
+        }
+
+        touched_products_by_id: dict[int, ProductModel] = {}
 
         for product in request.products:
             url_str = product.url
             if not url_str:
                 continue
-                
-            # If already active, blocked, miscellaneous or in purgatory, skip
-            if (url_str in active_urls or 
-                url_str in blocked_urls or 
-                url_str in misc_urls or 
-                url_str in purgatory_urls):
+
+            if url_str in blocked_urls or url_str in misc_urls:
+                continue
+
+            shop_name, source_type, sale_type = _resolve_extension_shop(
+                getattr(product, "shop_name", None), url_str
+            )
+
+            # 1. Oferta ya vinculada al catálogo: refrescar disponibilidad y actualizar precio + histórico
+            if url_str in active_offers_by_url:
+                if check_is_vintage(product.title) or check_is_vintage(url_str):
+                    skipped_irrelevant += 1
+                    continue
+
+                existing_offer = active_offers_by_url[url_str]
+                existing_offer.last_seen = now_naive
+                if getattr(product, "is_available", None) is not None:
+                    existing_offer.is_available = bool(product.is_available)
+
+                if product.price > 0 and (
+                    existing_offer.price is None
+                    or abs(existing_offer.price - product.price) > 0.01
+                ):
+                    existing_offer.price = product.price
+                    existing_offer.last_price_update = now_naive
+                    if existing_offer.id is not None:
+                        db.add(
+                            PriceHistoryModel(
+                                offer_id=existing_offer.id,
+                                price=product.price,
+                                recorded_at=now_naive,
+                            )
+                        )
+                    if existing_offer.product is not None and existing_offer.product.id is not None:
+                        touched_products_by_id[existing_offer.product.id] = existing_offer.product
+                    price_updated += 1
+                continue
+
+            # 2. Oferta esperando en el Purgatorio: actualizar precio si ha cambiado
+            if url_str in pending_by_url:
+                pending_item = pending_by_url[url_str]
+                if product.price > 0 and (
+                    pending_item.price is None
+                    or abs(pending_item.price - product.price) > 0.01
+                ):
+                    pending_item.price = product.price
+                    pending_item.last_price_update = now_naive
+                    pending_item.found_at = now_naive
+                    price_updated += 1
                 continue
 
             # Regla 2 AGENTS.md: Filtrar artículos vintage de los 80 en importación
-            if check_is_vintage(product.title):
-                logger.info(f"🚫 [Wallapop Import] Ignorando artículo vintage: '{product.title}'")
+            if check_is_vintage(product.title) or check_is_vintage(url_str):
+                logger.info(f"🚫 [Extension Import] Ignorando artículo vintage: '{product.title}'")
                 skipped_irrelevant += 1
                 continue
-                
+
             # Apply MOTU Relevance check
             is_relevant, reason = validate_motu_relevance(product.title)
             if not is_relevant:
-                # Add to Blacklist to prevent future parsing
                 bl = BlackcludedItemModel(
                     url=url_str,
                     scraped_name=product.title,
                     reason=f"Descarte automático (Importación): {reason}",
-                    source_type="Peer-to-Peer"
+                    source_type=source_type,
                 )
                 db.add(bl)
-                
-                # Add history log
+
                 history = OfferHistoryModel(
                     offer_url=url_str,
                     product_name=product.title,
-                    shop_name="Wallapop",
+                    shop_name=shop_name,
                     price=product.price,
                     action_type="AUTO_DISCARDED_RELEVANCE",
-                    details=json.dumps({"reason": reason})
+                    details=json.dumps({"reason": reason}),
                 )
                 db.add(history)
                 blocked_urls.add(url_str)
                 skipped_irrelevant += 1
                 continue
-                
+
+            scraped_name = f"[Wallapop] {product.title}" if shop_name == "Wallapop" else product.title
             pending = PendingMatchModel(
-                scraped_name=f"[Wallapop] {product.title}",
+                scraped_name=scraped_name,
                 price=product.price,
-                currency="EUR",
+                currency=(getattr(product, "currency", None) or "EUR").upper(),
                 url=url_str,
-                shop_name="Wallapop",
-                source_type="Peer-to-Peer",
+                shop_name=shop_name,
+                source_type=source_type,
+                sale_type=sale_type,
                 image_url=product.imageUrl,
-                found_at=datetime.now(timezone.utc),
+                found_at=now_naive,
             )
             db.add(pending)
+            pending_by_url[url_str] = pending
             imported += 1
-            
+
+        if touched_products_by_id:
+            from src.application.services.catalog_consolidation_service import sync_products_market_stats_bulk
+            sync_products_market_stats_bulk(db, list(touched_products_by_id.values()))
+
         # Clean up once more after addition, then commit
         clean_purgatory_globally(db)
         db.commit()
 
-    logger.info(f"[Wallapop Extension] Importados {imported} productos al Purgatorio (omitidos={skipped_irrelevant})")
-    return {"status": "success", "imported": imported, "skipped_irrelevant": skipped_irrelevant, "total_received": len(request.products)}
+        if price_updated > 0:
+            try:
+                from src.application.services.market_analytics_service import MarketAnalyticsService
+                MarketAnalyticsService.invalidate_market_index_cache()
+            except Exception:
+                pass
+        if imported > 0:
+            try:
+                from src.interfaces.api.routers.products import clear_purgatory_counts_cache
+                clear_purgatory_counts_cache()
+            except Exception:
+                pass
+
+    logger.info(
+        f"[Extension Import] Importados={imported}, precios_actualizados={price_updated}, omitidos={skipped_irrelevant}"
+    )
+    return {
+        "status": "success",
+        "imported": imported,
+        "price_updated": price_updated,
+        "skipped_irrelevant": skipped_irrelevant,
+        "total_received": len(request.products),
+    }
 
 
 @router.get("/api/radar/p2p-opportunities", response_model=List[P2POpportunityOutput])

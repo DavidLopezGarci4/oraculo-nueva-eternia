@@ -1,69 +1,36 @@
-# Extensión Chrome: Oráculo de Eternia - Wallapop Connector
+# Extensión Chrome: Oráculo de Nueva Eternia - Scanner Multitienda (v1.1)
 
-## Instalación en Chrome
+Captura pasiva desde tu navegador real para alimentar el **Purgatorio** y actualizar el **histórico de precios y volatilidad** en tu colección sin tráfico automatizado ni bloqueos anti-bot.
 
-### Pasos:
+## Tiendas Soportadas
 
-1. **Abre Chrome** y ve a `chrome://extensions/`
+- **Wallapop** (`wallapop.com`)
+- **Vinted** (`vinted.es`, `vinted.fr`, `vinted.com`)
+- **eBay.es** (`ebay.es`, `ebay.com`) — listados `/sch/`, `/b/`, `/str/` y fichas `/itm/`
+- **SmythsToys** (`smythstoys.com`) — búsquedas `/search`, categorías y fichas `/p/`
+- **Fantasía Personajes** (`fantasiapersonajes.es`) — búsquedas y fichas de producto
 
-2. **Activa el Modo Desarrollador** (interruptor arriba a la derecha)
+## Instalación o Recarga tras Actualizar
 
-3. **Haz clic en "Cargar descomprimida"**
+1. Abre Chrome y ve a `chrome://extensions/`
+2. Activa el **Modo Desarrollador** (arriba a la derecha)
+3. Si es nueva instalación: haz clic en **"Cargar descomprimida"** y selecciona `oraculo-nueva-eternia/chrome-extension/`
+4. **Si ya la tenías instalada:** pulsa el botón **Actualizar / Recargar (↻)** en la tarjeta de la extensión para aplicar los nuevos permisos de eBay.es, SmythsToys y Fantasía Personajes.
 
-4. **Selecciona la carpeta**:
-   ```
-   oraculo-nueva-eternia/chrome-extension/
-   ```
+## Configuración
 
-5. **¡Listo!** Verás el icono del Oráculo en tu barra de extensiones.
-
----
-
-## Primer Uso
-
-1. **Haz clic en el icono** de la extensión (👁️)
-2. **Configura la URL del servidor**:
+1. Haz clic en el icono de la extensión (👁️)
+2. Configura la URL del servidor:
+   - Producción OCI: `https://tu-dominio-o-url`
    - Local: `http://localhost:8000`
-   - Docker: `http://tu-ip-local:8000`
-3. **Configura la Clave de la Extensión**: el mismo valor que `EXTENSION_API_KEY` en el `.env` del backend (distinta de `ORACULO_API_KEY`, esta es de bajo privilegio y solo habilita el import de Wallapop)
-4. **Guarda la configuración**
-
----
+3. Configura la Clave de la Extensión (`EXTENSION_API_KEY` de tu `.env`, clave de bajo privilegio que solo habilita `POST /api/wallapop/import`).
+4. Pulsa **Guardar Configuración**.
 
 ## Cómo Funciona
 
-1. **Navega a Wallapop** y busca productos (ej: "motu origins")
-2. **Aparecerá un botón dorado** en la esquina inferior derecha: "Enviar al Oráculo"
-3. **El contador rojo** indica cuántos productos detectó en la página
-4. **Haz clic en el botón** para enviar todos los productos al Purgatorio
-
----
-
-## Fallback Automático
-
-Si el servidor no está disponible, la extensión:
-1. **Copia los datos al portapapeles** en formato compatible
-2. Podrás pegarlos en `import_wallapop.bat` manualmente
-
----
-
-## Notas Técnicas
-
-- La extensión solo se activa en páginas de `wallapop.com`
-- Los productos se guardan en el **Purgatorio** para revisión manual
-- No requiere credenciales de Wallapop
-- Funciona porque el navegador ya tiene la sesión iniciada
-
----
-
-## Iconos (Opcional)
-
-Para añadir iconos personalizados, coloca archivos PNG en:
-```
-chrome-extension/icons/
-├── icon16.png   (16x16)
-├── icon48.png   (48x48)
-└── icon128.png  (128x128)
-```
-
-Sin iconos, Chrome mostrará un icono genérico.
+1. Abre cualquiera de las 5 tiendas soportadas y busca artículos MOTU Origins (p.ej. `masters of the universe origins`).
+2. Aparecerá un botón dorado en la esquina inferior derecha (`Enviar SmythsToys`, `Enviar Ebay.es`, etc.) con el contador de artículos detectados.
+3. Al hacer clic:
+   - **Ofertas nuevas relevantes** entran al **Purgatorio** con su `shop_name` correcto y su estado de stock.
+   - **Ofertas ya vinculadas en catálogo o pendientes en Purgatorio** actualizan automáticamente su precio actual, disponibilidad y registran un nuevo punto en el **histórico de precios (`price_history`)** para tus estadísticas de volatilidad.
+   - Artículos **vintage (años 80)** o de marcas ajenas se filtran automáticamente.

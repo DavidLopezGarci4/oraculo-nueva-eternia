@@ -64,6 +64,7 @@ _SESSION_TARGETS = [
     "src.infrastructure.scrapers.pipeline.SessionCloud",
     "src.infrastructure.scrapers.wallapop_manual_importer.SessionCloud",
     "src.application.services.vinted_hunter_service.SessionCloud",
+    "src.application.services.oci_retail_scheduler.SessionCloud",
     "src.application.services.market_analytics_service.SessionCloud",
     "src.application.services.budget_optimizer_service.SessionCloud",
     "src.application.services.github_quota_service.SessionCloud",
@@ -154,6 +155,13 @@ def client():
     )
     p_vs.start()
     active.append(p_vs)
+
+    p_oci = patch(
+        "src.application.services.oci_retail_scheduler.OciRetailSchedulerService.start",
+        return_value=None,
+    )
+    p_oci.start()
+    active.append(p_oci)
 
     from src.interfaces.api.main import app
     with TestClient(app, raise_server_exceptions=True) as c:
