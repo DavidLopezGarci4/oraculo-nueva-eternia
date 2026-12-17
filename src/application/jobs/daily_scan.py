@@ -295,6 +295,31 @@ async def run_daily_scan(progress_callback=None):
                             except Exception as eq_err:
                                 db.rollback()
                                 logger.warning(f"⚠️ No se pudo encolar job de respaldo para SmythsToys: {eq_err}")
+                        elif scraper.spider_name.lower() in {"wallapop", "fantasia personajes", "ebay.es"} and os.environ.get("GITHUB_ACTIONS") == "true":
+                            _nexus_job_map = {
+                                "wallapop": "wallapop",
+                                "fantasia personajes": "fantasia",
+                                "ebay.es": "ebay",
+                            }
+                            job_query = _nexus_job_map[scraper.spider_name.lower()]
+                            try:
+                                existing_job = (
+                                    db.query(WallapopJobModel)
+                                    .filter(
+                                        WallapopJobModel.status == "pending",
+                                        WallapopJobModel.query.in_([job_query, "auto"]),
+                                    )
+                                    .first()
+                                )
+                                if not existing_job:
+                                    db.add(WallapopJobModel(query=job_query, status="pending"))
+                                    db.commit()
+                                    update_task_log(
+                                        f"🔄 [Auto-Fallback Purgatorio] Trabajo '{job_query}' encolado en Supabase para resolución por Nexus Bridge."
+                                    )
+                            except Exception as eq_err:
+                                db.rollback()
+                                logger.warning(f"⚠️ No se pudo encolar job de respaldo para {scraper.spider_name}: {eq_err}")
                     elif not offers:
                         logger.info(f"⚪ [{scraper.spider_name}] Scrape completed with 0 items returned.")
                         log_entry.status = "success_empty"

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import re
 import io
 import sys
@@ -240,6 +241,71 @@ class EbayScraper(BaseScraper):
 
             if not offers and fast_blocked_queries == len(queries_config) and (pw_blocked or pw_had_error):
                 self.blocked = True
+
+        # 3. Opción 3 (Aditiva): API oficial eBay Browse API (OAuth2 Client Credentials, EBAY_ES)
+        client_id = os.environ.get("EBAY_CLIENT_ID")
+        client_secret = os.environ.get("EBAY_CLIENT_SECRET")
+        if not offers and client_id and client_secret:
+            from src.infrastructure.scrapers.catalog_api_providers import fetch_ebay_browse_api_offers
+            self._log("🔑 [Ebay.es] [Opción 3 API Oficial]: Consultando eBay Browse API (EBAY_ES)...")
+            sandbox = os.environ.get("EBAY_SANDBOX", "").strip().lower() == "true"
+            api_offers = await fetch_ebay_browse_api_offers(
+                queries=queries_config,
+                client_id=client_id,
+                client_secret=client_secret,
+                marketplace_id="EBAY_ES",
+                sandbox=sandbox,
+                log_callback=self._log,
+            )
+            for o in api_offers:
+                itm_key = self._extract_itm_id(o.url)
+                if itm_key not in seen_itm_ids:
+                    seen_itm_ids.add(itm_key)
+                    offers.append(o)
+                    self.items_scraped += 1
+
+        # 4. Opción 4 (Aditiva): Feed de producto / Google Shopping Index API
+        if not offers:
+            feed_url = os.environ.get("EBAY_FEED_URL")
+            if feed_url:
+                from src.infrastructure.scrapers.catalog_api_providers import fetch_product_feed_offers
+                feed_offers = await fetch_product_feed_offers(
+                    feed_url=feed_url,
+                    shop_name=self.shop_name,
+                    currency="EUR",
+                    source_type="Peer-to-Peer",
+                    sale_type="Fixed_P2P",
+                    log_callback=self._log,
+                )
+                for o in feed_offers:
+                    itm_key = self._extract_itm_id(o.url)
+                    if itm_key not in seen_itm_ids:
+                        seen_itm_ids.add(itm_key)
+                        offers.append(o)
+                        self.items_scraped += 1
+
+        if not offers:
+            from src.infrastructure.scrapers.catalog_api_providers import fetch_google_shopping_api_offers
+            shop_offers = await fetch_google_shopping_api_offers(
+                shop_name=self.shop_name,
+                domain_filter="ebay.es",
+                merchant_aliases=["ebay", "ebay.es"],
+                queries=queries_config,
+                country="es",
+                hl="es",
+                source_type="Peer-to-Peer",
+                sale_type="Fixed_P2P",
+                log_callback=self._log,
+            )
+            for o in shop_offers:
+                itm_key = self._extract_itm_id(o.url)
+                if itm_key not in seen_itm_ids:
+                    seen_itm_ids.add(itm_key)
+                    offers.append(o)
+                    self.items_scraped += 1
+
+        if offers:
+            self.blocked = False
 
         self._log(f"📊 [{self.shop_name}] Total extraído: {len(offers)} ofertas únicas.")
         return offers

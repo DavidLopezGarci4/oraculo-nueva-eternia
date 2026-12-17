@@ -10,6 +10,10 @@ on:
         description: 'Specific shops to scrape (space separated, e.g. actiontoys fantasia lamansiondelterror)'
         required: false
         default: ''
+      enable_google_shopping_fallback:
+        description: 'Enable ScraperAPI Google Shopping fallback for blocked shops (true/false)'
+        required: false
+        default: 'false'
 
 jobs:
   scrape:
@@ -138,6 +142,18 @@ jobs:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
           APIFY_TOKEN2: ${{ secrets.APIFY_TOKEN2 }}
           APIFY_TOKEN3: ${{ secrets.APIFY_TOKEN3 }}
+          EBAY_CLIENT_ID: ${{ secrets.EBAY_CLIENT_ID }}
+          EBAY_CLIENT_SECRET: ${{ secrets.EBAY_CLIENT_SECRET }}
+          EBAY_SANDBOX: ${{ vars.EBAY_SANDBOX || 'false' }}
+          SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+          SMYTHS_FEED_URL: ${{ secrets.SMYTHS_FEED_URL }}
+          AWIN_SMYTHS_FEED_URL: ${{ secrets.AWIN_SMYTHS_FEED_URL }}
+          FANTASIA_FEED_URL: ${{ secrets.FANTASIA_FEED_URL }}
+          EBAY_FEED_URL: ${{ secrets.EBAY_FEED_URL }}
+          BIXOTO_FEED_URL: ${{ secrets.BIXOTO_FEED_URL }}
+          WALLAPOP_RESIDENTIAL_PROXY: ${{ secrets.WALLAPOP_RESIDENTIAL_PROXY }}
+          SCRAPERAPI_GOOGLE_SHOPPING: ${{ github.event.inputs.enable_google_shopping_fallback || vars.SCRAPERAPI_GOOGLE_SHOPPING || 'false' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           INPUT_SHOPS: ${{ github.event.inputs.shops }}

@@ -211,6 +211,7 @@ class WallapopJobResultOffer(BaseModel):
     price: float
     currency: str = "EUR"
     url: str
+    shop_name: str | None = None
     image_url: str | None = None
     source_type: str = "Peer-to-Peer"
     sale_type: str = "Fixed_P2P"

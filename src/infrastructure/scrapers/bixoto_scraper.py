@@ -1,11 +1,13 @@
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 import asyncio
 import logging
+import os
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from bs4 import BeautifulSoup
+from curl_cffi.requests import AsyncSession
 
 from src.core.vintage_utils import check_is_vintage
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
@@ -190,5 +192,239 @@ class BixotoScraper(BaseScraper):
                 page_num += 1
                 await self._random_sleep(0.5, 1.5)
 
+        # Opción 2 (Aditiva): Endpoint público SvelteKit __data.json (cuando el SSR HTML devuelve tarjetas genéricas)
+        if not products and not self.blocked:
+            self._log(
+                f"⚡ [{self.spider_name}] [Opción 2 API SvelteKit]: Consultando endpoint público __data.json...",
+                level="info",
+            )
+            json_offers = await self._search_sveltekit_json_api(query, seen_urls)
+            products.extend(json_offers)
+
+        # Opción 3 (Aditiva): Feed de catálogo oficial/afiliación si está configurado
+        feed_url = os.environ.get("BIXOTO_FEED_URL")
+        if not products and feed_url:
+            from src.infrastructure.scrapers.catalog_api_providers import fetch_product_feed_offers
+            feed_offers = await fetch_product_feed_offers(
+                feed_url=feed_url,
+                shop_name=self.shop_name,
+                currency="EUR",
+                log_callback=self._log,
+            )
+            for fo in feed_offers:
+                if fo.url not in seen_urls:
+                    seen_urls.add(fo.url)
+                    fo.shipping_price = 3.99
+                    products.append(fo)
+                    self.items_scraped += 1
+
         self._log(f"📊 [{self.spider_name}] Total extraído: {len(products)} reliquias únicas.")
         return products
+
+    @staticmethod
+    def _resolve_sveltekit_devalue(
+        arr: List[Any],
+        idx: Any,
+        depth: int = 0,
+        visiting: Optional[set] = None,
+    ) -> Any:
+        """Deserializa referencias de índices del formato SvelteKit `devalue`."""
+        if depth > 12 or not isinstance(idx, int) or idx < 0 or idx >= len(arr):
+            return idx
+        if visiting is None:
+            visiting = set()
+        if idx in visiting:
+            return None
+        visiting.add(idx)
+        try:
+            val = arr[idx]
+            if isinstance(val, dict):
+                return {
+                    k: BixotoScraper._resolve_sveltekit_devalue(arr, v, depth + 1, visiting)
+                    for k, v in val.items()
+                }
+            if isinstance(val, list):
+                if len(val) == 2 and val[0] == "EmptyRef":
+                    return None
+                if len(val) == 2 and isinstance(val[0], str) and val[0] in ("ShallowReactive", "Reactive", "Ref"):
+                    return BixotoScraper._resolve_sveltekit_devalue(arr, val[1], depth + 1, visiting)
+                if len(val) >= 1 and val[0] == "Set":
+                    return [
+                        BixotoScraper._resolve_sveltekit_devalue(arr, x, depth + 1, visiting)
+                        for x in val[1:]
+                    ]
+                return [
+                    BixotoScraper._resolve_sveltekit_devalue(arr, x, depth + 1, visiting)
+                    for x in val
+                ]
+            return val
+        finally:
+            visiting.discard(idx)
+
+    @staticmethod
+    def _extract_bixoto_price(prod: Dict[str, Any]) -> float:
+        for key in ("final_price_with_tax", "price_with_tax", "regular_price_with_tax"):
+            raw = prod.get(key)
+            if isinstance(raw, (int, float)) and raw > 0:
+                return round(float(raw), 2)
+
+        raw_net = prod.get("final_price") or prod.get("price") or prod.get("regular_price")
+        if isinstance(raw_net, (int, float)) and raw_net > 0:
+            vat = prod.get("vat_rate")
+            if isinstance(vat, (int, float)) and 0 <= vat <= 50:
+                return round(float(raw_net) * (1.0 + float(vat) / 100.0), 2)
+            return round(float(raw_net), 2)
+        return 0.0
+
+    def _parse_sveltekit_json(self, payload: Dict[str, Any], seen_urls: set) -> List[ScrapedOffer]:
+        """Extrae ofertas válidas del payload JSON SvelteKit (`__data.json`)."""
+        offers: List[ScrapedOffer] = []
+        nodes = payload.get("nodes")
+        if not isinstance(nodes, list):
+            return offers
+
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("type") != "data":
+                continue
+            arr = node.get("data")
+            if not isinstance(arr, list) or not arr or not isinstance(arr[0], dict):
+                continue
+            search_idx = arr[0].get("search")
+            if not isinstance(search_idx, int) or search_idx < 0 or search_idx >= len(arr):
+                continue
+            search_raw = arr[search_idx]
+            if not isinstance(search_raw, dict) or "products" not in search_raw:
+                continue
+
+            raw_products = self._resolve_sveltekit_devalue(arr, search_raw["products"])
+            if not isinstance(raw_products, list):
+                continue
+
+            for prod in raw_products:
+                if not isinstance(prod, dict):
+                    continue
+                title = str(prod.get("name") or prod.get("title") or "").strip()
+                slug = str(prod.get("slug") or "").strip()
+                if not title or not slug:
+                    continue
+
+                t_lower = title.lower()
+                if not any(k in t_lower for k in self.MOTU_KEYWORDS):
+                    continue
+                if check_is_vintage(title) or check_is_vintage(slug):
+                    continue
+
+                full_url = f"https://bixoto.com/es/p/{slug.lstrip('/')}"
+                if full_url in seen_urls:
+                    continue
+
+                price_val = self._extract_bixoto_price(prod)
+                if price_val <= 0.0:
+                    continue
+                seen_urls.add(full_url)
+
+                img_url: Optional[str] = None
+                images = prod.get("images")
+                if isinstance(images, list) and images:
+                    first_img = images[0]
+                    if isinstance(first_img, dict):
+                        img_url = first_img.get("url") or None
+                    elif isinstance(first_img, str) and first_img.strip():
+                        img_url = first_img.strip()
+
+                ean: Optional[str] = None
+                raw_ean = str(prod.get("ean13") or "").strip()
+                if re.match(r"^\d{8,14}$", raw_ean):
+                    ean = raw_ean
+                elif isinstance(prod.get("ean13s"), list):
+                    for cand in prod["ean13s"]:
+                        cand_str = str(cand or "").strip()
+                        if re.match(r"^\d{8,14}$", cand_str):
+                            ean = cand_str
+                            break
+
+                is_avl = True
+                if prod.get("in_stock") is False:
+                    is_avl = False
+                elif isinstance(prod.get("stock"), dict):
+                    st = prod["stock"]
+                    if st.get("status") == 0 or st.get("quantity") == 0:
+                        is_avl = False
+
+                offers.append(
+                    ScrapedOffer(
+                        product_name=title,
+                        price=price_val,
+                        currency="EUR",
+                        url=full_url,
+                        shop_name=self.shop_name,
+                        is_available=is_avl,
+                        image_url=img_url,
+                        ean=ean,
+                        shipping_price=3.99,
+                        source_type="Retail",
+                        sale_type="Retail",
+                    )
+                )
+                self.items_scraped += 1
+
+        return offers
+
+    async def _search_sveltekit_json_api(self, query: str, seen_urls: set) -> List[ScrapedOffer]:
+        """Consulta el endpoint JSON interno público de SvelteKit `/es/__data.json`."""
+        if query and query not in ("auto", "*"):
+            terms = [query]
+        else:
+            terms = [
+                "masters of the universe origins",
+                "masters of the universe",
+                "masters del universo",
+            ]
+
+        offers: List[ScrapedOffer] = []
+        headers = {**self._get_random_header(), "Accept": "application/json"}
+
+        try:
+            async with AsyncSession(impersonate="chrome124") as session:
+                for idx, term in enumerate(terms, start=1):
+                    if self.blocked:
+                        break
+                    resp = await session.get(
+                        "https://bixoto.com/es/__data.json",
+                        params={"search": term, "brands": "mattel"},
+                        headers=headers,
+                        timeout=25,
+                    )
+                    if resp.status_code in (403, 429):
+                        self.blocked = True
+                        self._log(
+                            f"🛡️ [{self.spider_name}] Bloqueo HTTP {resp.status_code} en __data.json.",
+                            level="warning",
+                        )
+                        break
+                    if resp.status_code != 200:
+                        self._log(
+                            f"⚠️ [{self.spider_name}] __data.json devolvió HTTP {resp.status_code} para '{term}'.",
+                            level="warning",
+                        )
+                        continue
+
+                    try:
+                        payload = resp.json()
+                    except Exception as json_err:
+                        self._log(
+                            f"⚠️ [{self.spider_name}] Error parseando JSON SvelteKit para '{term}': {json_err}",
+                            level="warning",
+                        )
+                        continue
+
+                    batch = self._parse_sveltekit_json(payload, seen_urls)
+                    offers.extend(batch)
+                    self._log(
+                        f"📄 [{self.spider_name}] [API SvelteKit] Consulta {idx}/{len(terms)}: {len(batch)} ofertas nuevas."
+                    )
+                    await self._random_sleep(0.3, 0.8)
+        except Exception as e:
+            self._log(f"⚠️ [{self.spider_name}] Error en API SvelteKit: {e}", level="warning")
+
+        return offers

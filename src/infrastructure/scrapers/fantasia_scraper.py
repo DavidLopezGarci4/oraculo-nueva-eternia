@@ -1,6 +1,7 @@
 from typing import List, Optional
 import asyncio
 import logging
+import os
 from playwright.async_api import BrowserContext, Page
 from bs4 import BeautifulSoup
 
@@ -93,6 +94,12 @@ class FantasiaScraper(BaseScraper):
 
             # Fail-fast si Cloudflare/CAPTCHA bloqueó la búsqueda: evitar golpear URLs directas o Playwright
             if self.blocked and not products:
+                api_offers = await self._search_api_fallbacks(query)
+                if api_offers:
+                    self.blocked = False
+                    self.items_scraped += len(api_offers)
+                    self._log(f"📊 [{self.shop_name}] Total extraído: {len(api_offers)} ofertas.")
+                    return api_offers
                 self._log(
                     f"🛡️ [{self.spider_name}] Bloqueo Cloudflare/CAPTCHA activo en origen (HTTP 403). Abortando incursión para preservar ofertas activas.",
                     level="warning",
@@ -123,11 +130,61 @@ class FantasiaScraper(BaseScraper):
             logger.warning(f"[{self.spider_name}] Fast crawl encountered error: {e}. Falling back to Playwright.")
 
         if self.blocked:
+            api_offers = await self._search_api_fallbacks(query)
+            if api_offers:
+                self.blocked = False
+                self.items_scraped += len(api_offers)
+                self._log(f"📊 [{self.shop_name}] Total extraído: {len(api_offers)} ofertas.")
+                return api_offers
             self._log(f"📊 [{self.shop_name}] Total extraído: 0 ofertas.")
             return []
 
         # Fallback to Playwright solo si curl-cffi devolvió 0 resultados sin bloqueo explícito
-        return await self._search_playwright(search_url)
+        pw_offers = await self._search_playwright(search_url)
+        if not pw_offers:
+            api_offers = await self._search_api_fallbacks(query)
+            if api_offers:
+                self.blocked = False
+                self.items_scraped += len(api_offers)
+                self._log(f"📊 [{self.shop_name}] Total extraído: {len(api_offers)} ofertas.")
+                return api_offers
+        return pw_offers
+
+    async def _search_api_fallbacks(self, query: str) -> List[ScrapedOffer]:
+        """Opciones 3 y 4 (Aditivas): Feed de catálogo oficial y Google Shopping/Search Index API."""
+        from src.infrastructure.scrapers.catalog_api_providers import (
+            fetch_google_shopping_api_offers,
+            fetch_product_feed_offers,
+        )
+
+        feed_url = os.environ.get("FANTASIA_FEED_URL")
+        if feed_url:
+            self._log(f"📦 [{self.spider_name}] [Opción 3 Feed API]: Consultando feed de catálogo...")
+            feed_offers = await fetch_product_feed_offers(
+                feed_url=feed_url,
+                shop_name=self.shop_name,
+                currency="EUR",
+                log_callback=self._log,
+            )
+            if feed_offers:
+                return feed_offers
+
+        queries = (
+            ["masters of the universe origins", "masters del universo origins"]
+            if not query or query in ("auto", "*")
+            else [query]
+        )
+        return await fetch_google_shopping_api_offers(
+            shop_name=self.shop_name,
+            domain_filter="fantasiapersonajes.es",
+            merchant_aliases=["fantasia personajes", "fantasía personajes", "fantasiapersonajes"],
+            queries=queries,
+            country="es",
+            hl="es",
+            source_type="Retail",
+            sale_type="Retail",
+            log_callback=self._log,
+        )
 
     async def _search_playwright(self, search_url: str) -> List[ScrapedOffer]:
         from playwright.async_api import async_playwright

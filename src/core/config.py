@@ -87,6 +87,20 @@ class Settings(BaseSettings):
     # AI Conversational Assistant (Phase 86)
     GEMINI_API_KEY: str | None = None
 
+    # Additive Catalog & Marketplace API Fallbacks
+    EBAY_CLIENT_ID: str | None = None
+    EBAY_CLIENT_SECRET: str | None = None
+    EBAY_SANDBOX: bool = False
+    SERPER_API_KEY: str | None = None
+    SERPAPI_KEY: str | None = None
+    SMYTHS_FEED_URL: str | None = None
+    AWIN_SMYTHS_FEED_URL: str | None = None
+    FANTASIA_FEED_URL: str | None = None
+    EBAY_FEED_URL: str | None = None
+    BIXOTO_FEED_URL: str | None = None
+    WALLAPOP_RESIDENTIAL_PROXY: str | None = None
+    SCRAPERAPI_GOOGLE_SHOPPING: bool = False
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_ignore_empty=True,
@@ -117,6 +131,27 @@ else:
 
 if settings.SCRAPERAPI_KEY:
     os.environ["SCRAPERAPI_KEY"] = settings.SCRAPERAPI_KEY
+
+for _opt_env_name in (
+    "EBAY_CLIENT_ID",
+    "EBAY_CLIENT_SECRET",
+    "SERPER_API_KEY",
+    "SERPAPI_KEY",
+    "SMYTHS_FEED_URL",
+    "AWIN_SMYTHS_FEED_URL",
+    "FANTASIA_FEED_URL",
+    "EBAY_FEED_URL",
+    "BIXOTO_FEED_URL",
+    "WALLAPOP_RESIDENTIAL_PROXY",
+):
+    _opt_val = getattr(settings, _opt_env_name, None)
+    if _opt_val:
+        os.environ.setdefault(_opt_env_name, _opt_val)
+
+if settings.EBAY_SANDBOX:
+    os.environ.setdefault("EBAY_SANDBOX", "true")
+if settings.SCRAPERAPI_GOOGLE_SHOPPING:
+    os.environ.setdefault("SCRAPERAPI_GOOGLE_SHOPPING", "true")
 
 # ─── Production secret guard (Phase AAA-1.5) ──────────────────────────────────
 # Insecure default secrets are tolerated in development but MUST NOT reach

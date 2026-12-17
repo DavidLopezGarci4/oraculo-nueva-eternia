@@ -101,8 +101,53 @@ class SmythsToysScraper(BaseScraper):
             self.blocked = False
             offers = await self._search_option_2(query)
 
+        # Niveles 4 y 5 (Aditivos): Feed de afiliación (Awin) y Google Shopping/Search Index API
+        if not offers:
+            api_offers = await self._search_api_fallbacks(query)
+            if api_offers:
+                offers = api_offers
+                self.blocked = False
+                self.items_scraped += len(offers)
+
         self._log(f"📊 [{self.shop_name}] Total extraído: {len(offers)} ofertas.")
         return offers
+
+    async def _search_api_fallbacks(self, query: str) -> List[ScrapedOffer]:
+        """Niveles 4 y 5 (Aditivos): Feed de afiliación Awin/Catálogo y Google Shopping Index API."""
+        from src.infrastructure.scrapers.catalog_api_providers import (
+            fetch_google_shopping_api_offers,
+            fetch_product_feed_offers,
+        )
+
+        feed_url = os.environ.get("SMYTHS_FEED_URL") or os.environ.get("AWIN_SMYTHS_FEED_URL")
+        if feed_url:
+            self._log("📦 SmythsToys [Nivel 4 Feed Awin/API]: Consultando feed de catálogo...")
+            feed_offers = await fetch_product_feed_offers(
+                feed_url=feed_url,
+                shop_name="SmythsToys",
+                currency="EUR",
+                log_callback=self._log,
+            )
+            if feed_offers:
+                return feed_offers
+
+        q_lower = (query or "").strip().lower()
+        queries = (
+            ["masters of the universe origins", "masters of the universe"]
+            if not q_lower or q_lower in ("auto", "completo", "full", "deep", "exhaustivo", "masters", "motu", "origins")
+            else [query]
+        )
+        return await fetch_google_shopping_api_offers(
+            shop_name="SmythsToys",
+            domain_filter="smythstoys.com",
+            merchant_aliases=["smyths toys", "smythstoys"],
+            queries=queries,
+            country="de",
+            hl="de",
+            source_type="Retail",
+            sale_type="Retail",
+            log_callback=self._log,
+        )
 
     async def _fast_infiltration(self, query: str, cookies: Optional[Dict[str, str]] = None) -> List[ScrapedOffer]:
         """Infiltración ultrarrápida vía curl_cffi y extracción de __NUXT_DATA__."""

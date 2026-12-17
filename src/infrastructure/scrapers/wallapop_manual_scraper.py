@@ -140,7 +140,85 @@ class WallapopManualScraper(BaseScraper):
                 await asyncio.sleep(random.uniform(1.2, 1.8))
         return offers
 
+    @staticmethod
+    def _resolve_fallback_proxy() -> Optional[str]:
+        return os.environ.get("WARP_PROXY") or None
+
+    @staticmethod
+    def _get_apify_tokens() -> List[str]:
+        candidates = [
+            os.environ.get("APIFY_TOKEN"),
+            os.environ.get("APIFY_TOKEN2") or os.environ.get("APYFY_TOKEN2"),
+            os.environ.get("APIFY_TOKEN3"),
+        ]
+        return [t for t in candidates if t]
+
+    async def _search_apify_fallback(self, queries: List[str], max_items: int = 40) -> List[ScrapedOffer]:
+        """Opción 4 (Aditiva): Fallback a Apify Actor en GitHub Actions cuando las IPs están bloqueadas por WAF."""
+        from src.infrastructure.scrapers.wallapop_scraper import WallapopScraper
+
+        tokens = self._get_apify_tokens()
+        if not tokens:
+            return []
+
+        parser_helper = WallapopScraper()
+        collected: List[ScrapedOffer] = []
+
+        async with AsyncSession() as session:
+            for q in queries:
+                if not q or check_is_vintage(q):
+                    continue
+                for idx, token in enumerate(tokens, start=1):
+                    if token in WallapopScraper.global_apify_exhausted_tokens:
+                        continue
+                    try:
+                        apify_url = (
+                            "https://api.apify.com/v2/acts/igolaizola~wallapop-scraper/"
+                            f"run-sync-get-dataset-items?token={token}"
+                        )
+                        resp = await session.post(
+                            apify_url,
+                            json={
+                                "query": q,
+                                "maxItems": max_items,
+                                "postalCode": "28001",
+                                "orderBy": "newest",
+                            },
+                            headers={"Content-Type": "application/json"},
+                            timeout=120,
+                        )
+                        if resp.status_code in (200, 201):
+                            items = resp.json()
+                            if isinstance(items, list):
+                                parsed = parser_helper._parse_wallapop_json_objects(items[:max_items])
+                                for o in parsed:
+                                    o.shop_name = self.shop_name
+                                collected.extend(parsed)
+                                self._log(
+                                    f"📄 [{self.shop_name}] [Apify Token {idx}] '{q}': {len(parsed)} ofertas extraídas."
+                                )
+                            break
+                        if resp.status_code in (402, 429):
+                            self._log(
+                                f"⚠️ [{self.shop_name}] Apify Token {idx} agotado (HTTP {resp.status_code}). Rotando...",
+                                level="warning",
+                            )
+                            WallapopScraper.global_apify_exhausted_tokens.add(token)
+                        else:
+                            self._log(
+                                f"⚠️ [{self.shop_name}] Apify Token {idx} devolvió HTTP {resp.status_code}.",
+                                level="warning",
+                            )
+                    except Exception as e:
+                        self._log(
+                            f"⚠️ [{self.shop_name}] Error consultando Apify Token {idx} para '{q}': {e}",
+                            level="warning",
+                        )
+
+        return collected
+
     async def search(self, query: str = "auto") -> List[ScrapedOffer]:
+        self.blocked = False
         if query != "auto" and check_is_vintage(query):
             self._log(f"🚫 WallapopManual: Búsqueda vintage bloqueada por política AGENTS.md ({query}).", level="warning")
             return []
@@ -156,9 +234,11 @@ class WallapopManualScraper(BaseScraper):
         is_deep_mode = q_clean in ["completo", "full", "deep", "exhaustivo"]
 
         all_offers: List[ScrapedOffer] = []
+        active_queries: List[str] = []
 
         if is_deep_mode:
             self._log("🌟 [NEXUS COMPLETO] Iniciando Incursión Profunda Escalonada (5 Familias con Paginación Segura)...")
+            active_queries = list(self.CORE_QUERIES)
             async with AsyncSession() as session:
                 for family_name, terms in self.FULL_FAMILIES.items():
                     self._log(f"📂 Procesando Familia: {family_name}...")
@@ -175,6 +255,7 @@ class WallapopManualScraper(BaseScraper):
                 queries = [q.strip() for q in query.split(",") if q.strip()]
             else:
                 queries = [query.strip()]
+            active_queries = list(queries)
 
             async with AsyncSession() as session:
                 for idx, q in enumerate(queries):
@@ -182,6 +263,29 @@ class WallapopManualScraper(BaseScraper):
                     all_offers.extend(term_offers)
                     if idx < len(queries) - 1:
                         await asyncio.sleep(random.uniform(1.2, 2.0))
+
+        # Opción 3 (Aditiva): Reintentar vía WARP_PROXY si la conexión directa fue bloqueada por WAF
+        warp_proxy = self._resolve_fallback_proxy()
+        if not all_offers and self.blocked and not proxy and warp_proxy:
+            self.blocked = False
+            self._log("🛰️ Wallapop [Opción 3 WARP]: Reintentando APIs v3 vía WARP_PROXY...")
+            async with AsyncSession() as warp_session:
+                for idx, q in enumerate(active_queries):
+                    term_offers = await self._search_with_pagination(warp_session, q, warp_proxy, max_pages=2)
+                    all_offers.extend(term_offers)
+                    if idx < len(active_queries) - 1:
+                        await asyncio.sleep(random.uniform(1.0, 1.5))
+
+        # Opción 4 (Aditiva): Fallback a Apify Actor en GitHub Actions (o si se habilita explícitamente)
+        apify_allowed = (
+            os.environ.get("GITHUB_ACTIONS") == "true"
+            or os.environ.get("WALLAPOP_ENABLE_APIFY_FALLBACK", "").strip().lower() == "true"
+        )
+        if not all_offers and self.blocked and apify_allowed and self._get_apify_tokens():
+            self._log("📡 Wallapop [Opción 4 API Apify]: Activando rotación de tokens Apify (igolaizola~wallapop-scraper)...")
+            apify_offers = await self._search_apify_fallback(active_queries, max_items=40)
+            if apify_offers:
+                all_offers.extend(apify_offers)
 
         # Deduplicar por URL y filtrar vintage (AGENTS.md Regla 2)
         seen = set()
@@ -194,14 +298,17 @@ class WallapopManualScraper(BaseScraper):
                 unique.append(o)
 
         self.items_scraped = len(unique)
-        if self.blocked and not unique:
+        if unique:
+            self.blocked = False
+            self._log(f"📊 [{self.shop_name}] Total extraído: {self.items_scraped} reliquias únicas enviadas al Purgatorio.")
+        elif self.blocked:
             self._log(
                 "🛡️ WallapopManual: bloqueado por WAF en todas las búsquedas. "
                 "Verifica que el Nexus Local Bridge (.\\run_nexus_bridge.ps1) esté corriendo con IP residencial.",
                 level="warning",
             )
         else:
-            self._log(f"📊 [{self.shop_name}] Total extraído: {self.items_scraped} reliquias únicas enviadas al Purgatorio.")
+            self._log(f"📊 [{self.shop_name}] Total extraído: 0 reliquias únicas enviadas al Purgatorio.")
         return unique
 
 

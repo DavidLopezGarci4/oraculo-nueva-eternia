@@ -26,7 +26,7 @@ from sqlalchemy import desc
 from src.core.vintage_utils import check_is_vintage
 from src.domain.models import WallapopJobModel
 from src.infrastructure.database_cloud import SessionCloud
-from src.interfaces.api.deps import verify_api_key
+from src.interfaces.api.deps import CANONICAL_SPIDER_NAMES, REGISTERED_SPIDERS, verify_api_key
 from src.interfaces.api.schemas import (
     WallapopJobCreateRequest,
     WallapopJobResultsRequest,
@@ -86,6 +86,23 @@ def claim_pending_wallapop_job(worker_id: str | None = None):
         return job
 
 
+def _resolve_nexus_shop_name(offer_shop_name: str | None, url: str) -> str:
+    if offer_shop_name:
+        canonical = CANONICAL_SPIDER_NAMES.get(offer_shop_name.lower().strip())
+        if canonical and canonical != "all":
+            return canonical
+        if offer_shop_name in REGISTERED_SPIDERS:
+            return offer_shop_name
+    u = (url or "").lower()
+    if "smythstoys" in u:
+        return "SmythsToys"
+    if "fantasiapersonajes" in u:
+        return "Fantasia Personajes"
+    if "ebay." in u:
+        return "Ebay.es"
+    return "Wallapop"
+
+
 @router.post("/{job_id}/results", response_model=WallapopJobResultsOutput, dependencies=[Depends(verify_api_key)])
 def submit_wallapop_job_results(job_id: int, request: WallapopJobResultsRequest):
     """Recibe los resultados de un worker local y los enruta al Purgatorio (Admin Only)."""
@@ -106,8 +123,7 @@ def submit_wallapop_job_results(job_id: int, request: WallapopJobResultsRequest)
 
         offers_payload = []
         for o in request.offers:
-            # Detectar tienda basada en la URL del producto
-            shop_name = "SmythsToys" if "smythstoys" in o.url.lower() else "Wallapop"
+            shop_name = _resolve_nexus_shop_name(getattr(o, "shop_name", None), o.url)
             offers_payload.append({
                 "product_name": o.product_name,
                 "price": o.price,
@@ -143,15 +159,15 @@ def submit_wallapop_job_results(job_id: int, request: WallapopJobResultsRequest)
             safe_error = html.escape(str(job.error_message or ""))
 
             if job.status == "done":
-                wallapop_count = sum(1 for o in offers_payload if o["shop_name"] == "Wallapop")
-                smyths_count = sum(1 for o in offers_payload if o["shop_name"] == "SmythsToys")
-                
-                parts = []
-                if wallapop_count > 0:
-                    parts.append(f"Wallapop: {wallapop_count}")
-                if smyths_count > 0:
-                    parts.append(f"Smyths Toys: {smyths_count}")
-                details_str = f" ({', '.join(parts)})" if parts else ""
+                counts_by_shop: dict[str, int] = {}
+                for o in offers_payload:
+                    s_name = o["shop_name"]
+                    counts_by_shop[s_name] = counts_by_shop.get(s_name, 0) + 1
+                details_str = (
+                    f" ({', '.join(f'{k}: {v}' for k, v in counts_by_shop.items())})"
+                    if counts_by_shop
+                    else ""
+                )
 
                 _dispatch_async_coro(telegram_service.send_message(
                     f"⚡ <b>[Nexus Bridge: PC Local]</b> Trabajo #{job_id} completado con éxito.\n"
