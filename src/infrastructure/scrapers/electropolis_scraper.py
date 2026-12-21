@@ -4,6 +4,7 @@ import logging
 from playwright.async_api import BrowserContext, Page
 from bs4 import BeautifulSoup
 
+from src.core.vintage_utils import check_is_vintage
 from src.infrastructure.scrapers.base import BaseScraper
 from src.infrastructure.scrapers.base import ScrapedOffer
 
@@ -29,8 +30,9 @@ class ElectropolisScraper(BaseScraper):
             
             try:
                 current_url = self.base_url
+                seen_urls = set()
                 page_num = 1
-                max_pages = 5
+                max_pages = 12
                 
                 while current_url and page_num <= max_pages:
                     self._log(f"🧭 [{self.shop_name}] Accediendo a página {page_num}...")
@@ -59,7 +61,8 @@ class ElectropolisScraper(BaseScraper):
                     page_count = 0
                     for item in items:
                         prod = self._parse_html_item(item)
-                        if prod:
+                        if prod and prod.url not in seen_urls:
+                            seen_urls.add(prod.url)
                             products.append(prod)
                             self.items_scraped += 1
                             page_count += 1
@@ -68,7 +71,10 @@ class ElectropolisScraper(BaseScraper):
                     # Pagination: Magento uses .pages .action.next
                     next_tag = soup.select_one('.pages .action.next')
                     if next_tag and next_tag.get('href'):
-                        current_url = next_tag.get('href')
+                        next_url = next_tag.get('href')
+                        if next_url == current_url or page_count == 0:
+                            break
+                        current_url = next_url
                         page_num += 1
                     else:
                         logger.info(f"[{self.spider_name}] End of pagination.")
@@ -92,6 +98,8 @@ class ElectropolisScraper(BaseScraper):
             
             link = a_tag.get('href')
             name = a_tag.get_text(strip=True)
+            if not name or check_is_vintage(name) or "masterverse" in name.lower():
+                return None
             
             # 2. Price (Magento 2 Robust Pattern)
             price_val = 0.0
@@ -116,6 +124,14 @@ class ElectropolisScraper(BaseScraper):
             is_avl = True
             if item.select_one('.stock.unavailable'):
                 is_avl = False
+
+            # 4. Image
+            img_url = None
+            img_tag = item.select_one('img.product-image-photo, img')
+            if img_tag:
+                cand = img_tag.get('data-src') or img_tag.get('src')
+                if cand and not cand.startswith('data:'):
+                    img_url = cand if cand.startswith('http') else f"https://www.electropolis.es{cand}"
             
             return ScrapedOffer(
                 product_name=name,
@@ -123,6 +139,7 @@ class ElectropolisScraper(BaseScraper):
                 currency="EUR",
                 url=link,
                 shop_name=self.spider_name,
+                image_url=img_url,
                 is_available=is_avl
             )
         except Exception as e:

@@ -18,6 +18,10 @@ class FantasiaScraper(BaseScraper):
     only when not blocked by anti-bot/Cloudflare challenges, plus direct tracking
     of known catalog items.
     """
+    AUTO_SEARCH_URLS: List[str] = [
+        "https://fantasiapersonajes.es/busqueda?controller=search&s=masters+of+the+universe&resultsPerPage=96",
+        "https://fantasiapersonajes.es/busqueda?controller=search&s=turtles+of+grayskull&resultsPerPage=36",
+    ]
     KNOWN_PRODUCT_URLS: List[str] = [
         "https://fantasiapersonajes.es/masters-of-the-universe-origins-man-at-arms-14-cm-mattel"
     ]
@@ -39,58 +43,73 @@ class FantasiaScraper(BaseScraper):
         products: List[ScrapedOffer] = []
         seen_urls = set()
 
-        # 1. Resolve search URL
+        # 1. Resolve search URLs
         if query and query not in ("auto", "*"):
             encoded = urllib.parse.quote_plus(query)
-            search_url = f"https://fantasiapersonajes.es/busqueda?controller=search&s={encoded}&resultsPerPage=36"
+            search_urls = [f"https://fantasiapersonajes.es/busqueda?controller=search&s={encoded}&resultsPerPage=96"]
         else:
-            search_url = self.base_url
+            search_urls = list(self.AUTO_SEARCH_URLS)
+        search_url = search_urls[0]
 
         # 2. Try fast stealth crawl via curl-cffi
         try:
-            current_url = search_url
-            page_num = 1
-            max_pages = 10
-
-            while current_url and page_num <= max_pages:
-                self._log(f"📡 [{self.spider_name}] Escaneando página {page_num}...")
-                html = await self._curl_get(current_url)
-                if not html:
+            for base_search_url in search_urls:
+                if self.blocked:
                     break
+                current_url = base_search_url
+                page_num = 1
+                max_pages = 10
 
-                soup = BeautifulSoup(html, 'html.parser')
-                items = soup.select('article.product-miniature, .product-miniature')
-                page_count = 0
-                if not items:
-                    # Check JSON-LD fallback
-                    json_prods = self._extract_from_json_ld(soup)
-                    for jp in json_prods:
-                        if jp.url not in seen_urls and not check_is_vintage(jp.product_name):
-                            seen_urls.add(jp.url)
-                            products.append(jp)
-                            self.items_scraped += 1
-                            page_count += 1
-                else:
-                    for item in items:
-                        prod = self._parse_html_item(item)
-                        if prod and prod.url not in seen_urls and not check_is_vintage(prod.product_name):
-                            seen_urls.add(prod.url)
-                            products.append(prod)
-                            self.items_scraped += 1
-                            page_count += 1
-                self._log(f"📄 [{self.shop_name}] Página {page_num}: {page_count} ofertas extraídas.")
+                while current_url and page_num <= max_pages:
+                    self._log(f"📡 [{self.spider_name}] Escaneando página {page_num}...")
+                    html = await self._curl_get(current_url)
+                    if not html:
+                        break
 
-                # Pagination
-                next_tag = soup.select_one('a.next.js-search-link, li.next a')
-                if next_tag and next_tag.get('href') and 'javascript:void' not in next_tag.get('href'):
-                    next_url = next_tag.get('href')
-                    if next_url.startswith('/'):
-                        next_url = f"https://fantasiapersonajes.es{next_url}"
-                    current_url = next_url
-                    page_num += 1
-                    await asyncio.sleep(0.5)
-                else:
-                    break
+                    soup = BeautifulSoup(html, 'html.parser')
+                    items = soup.select('article.product-miniature, .product-miniature')
+                    page_count = 0
+                    if not items:
+                        # Check JSON-LD fallback
+                        json_prods = self._extract_from_json_ld(soup)
+                        for jp in json_prods:
+                            if (
+                                jp.url not in seen_urls
+                                and not check_is_vintage(jp.product_name)
+                                and "masterverse" not in jp.product_name.lower()
+                            ):
+                                seen_urls.add(jp.url)
+                                products.append(jp)
+                                self.items_scraped += 1
+                                page_count += 1
+                    else:
+                        for item in items:
+                            prod = self._parse_html_item(item)
+                            if (
+                                prod
+                                and prod.url not in seen_urls
+                                and not check_is_vintage(prod.product_name)
+                                and "masterverse" not in prod.product_name.lower()
+                            ):
+                                seen_urls.add(prod.url)
+                                products.append(prod)
+                                self.items_scraped += 1
+                                page_count += 1
+                    self._log(f"📄 [{self.shop_name}] Página {page_num}: {page_count} ofertas extraídas.")
+
+                    # Pagination
+                    next_tag = soup.select_one('a.next.js-search-link, li.next a')
+                    if next_tag and next_tag.get('href') and 'javascript:void' not in next_tag.get('href'):
+                        next_url = next_tag.get('href')
+                        if next_url.startswith('/'):
+                            next_url = f"https://fantasiapersonajes.es{next_url}"
+                        if next_url == current_url:
+                            break
+                        current_url = next_url
+                        page_num += 1
+                        await asyncio.sleep(0.5)
+                    else:
+                        break
 
             # Fail-fast si Cloudflare/CAPTCHA bloqueó la búsqueda: evitar golpear URLs directas o Playwright
             if self.blocked and not products:
@@ -310,7 +329,12 @@ class FantasiaScraper(BaseScraper):
             if not a_tag: return None
             
             link = a_tag.get('href')
-            name = a_tag.get_text(strip=True)
+            raw_name = a_tag.get_text(strip=True)
+            title_attr = (a_tag.get('title') or '').strip()
+            if (not raw_name or raw_name.endswith(('...', '…'))) and title_attr and not title_attr.endswith(('...', '…')):
+                name = title_attr
+            else:
+                name = raw_name or title_attr
             
             if link and link.startswith('/'):
                  link = f"https://fantasiapersonajes.es{link}"
@@ -445,6 +469,14 @@ class FantasiaScraper(BaseScraper):
             if not name or not price: return None
             
             is_avl = "InStock" in status
+            ean_val = None
+            import re as _re
+            for cand in (data.get('gtin13'), data.get('gtin'), data.get('sku')):
+                if cand is not None:
+                    digits = _re.sub(r'\D', '', str(cand))
+                    if 8 <= len(digits) <= 14:
+                        ean_val = digits
+                        break
             
             return ScrapedOffer(
                 product_name=name,
@@ -453,7 +485,8 @@ class FantasiaScraper(BaseScraper):
                 url=link,
                 shop_name=self.spider_name,
                 is_available=is_avl,
-                image_url=img_url
+                image_url=img_url,
+                ean=ean_val,
             )
         except Exception:
             return None

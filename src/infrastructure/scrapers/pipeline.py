@@ -19,7 +19,11 @@ from src.core.vintage_utils import check_is_vintage
 
 HTTP_ONLY_SCRAPER_CLASSES = {
     "BixotoScraper",
+    "DeToyboysNLScraper",
+    "FrikiversoScraper",
+    "PixelatoyScraper",
     "SmythsToysScraper",
+    "Time4ActionToysDEScraper",
     "TriguetechScraper",
     "VintedScraper",
     "WallapopManualScraper",
@@ -392,8 +396,8 @@ class ScrapingPipeline:
                 if offer.is_vintage or (offer.product and getattr(offer.product, "is_vintage", False)):
                     continue
 
-                # Regla eBay: 48h de gracia para evitar falsos negativos por micro-bloqueos
-                if offer.shop_name == "Ebay.es" and offer.last_seen:
+                # Regla eBay y Amazon.es: 48h de gracia para evitar falsos negativos por micro-bloqueos o paginación parcial
+                if offer.shop_name in ("Ebay.es", "Amazon.es") and offer.last_seen:
                     last_seen_naive = offer.last_seen.replace(tzinfo=None) if offer.last_seen.tzinfo else offer.last_seen
                     if datetime.now(timezone.utc).replace(tzinfo=None) - last_seen_naive < timedelta(hours=48):
                         continue
@@ -717,11 +721,11 @@ class ScrapingPipeline:
                         unchanged_count += 1
                     continue
 
-                # d2. Relevance check for MOTU (Brand exclusion & keyword check)
+                # d2. Relevance check for MOTU (Brand exclusion & keyword check, with URL slug fallback)
                 if url_str not in existing_offers and url_str not in existing_misc and url_str not in existing_pending_urls:
                     from src.core.vintage_utils import validate_motu_relevance
                     from src.domain.models import OfferHistoryModel
-                    is_relevant, reason = validate_motu_relevance(offer.get('product_name', ''))
+                    is_relevant, reason = validate_motu_relevance(offer.get('product_name', ''), url=url_str)
                     if not is_relevant:
                         bl = BlackcludedItemModel(
                             url=url_str,

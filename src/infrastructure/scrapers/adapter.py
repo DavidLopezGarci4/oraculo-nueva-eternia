@@ -45,7 +45,8 @@ class Scraper3OXAdapter:
                     "first_seen_at": offer.first_seen_at.isoformat() if offer.first_seen_at else None,
                     "sold_at": offer.sold_at.isoformat() if offer.sold_at else None,
                     "is_sold": offer.is_sold,
-                    "shipping_price": offer.shipping_price
+                    "shipping_price": offer.shipping_price,
+                    "asin": getattr(offer, "asin", None),
                 }
                 transformed.append(transformed_item)
             except Exception as e:

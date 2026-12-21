@@ -4,6 +4,7 @@ import re
 from typing import List, Optional
 from bs4 import BeautifulSoup
 
+from src.core.vintage_utils import check_is_vintage
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -12,7 +13,7 @@ logger = logging.getLogger(__name__)
 class FrikimazScraper(BaseScraper):
     """
     Scraper for Frikimaz.es (PrestaShop).
-    curl-cffi fast path; Playwright fallback.
+    curl-cffi fast path with resultsPerPage=96; Playwright fallback.
     """
 
     def __init__(self):
@@ -21,6 +22,10 @@ class FrikimazScraper(BaseScraper):
 
     async def search(self, query: str) -> List[ScrapedOffer]:
         self._log(f"🕵️‍♂️ Iniciando búsqueda en Frikimaz para: {query}")
+
+        if query and query != "auto" and check_is_vintage(query):
+            self._log(f"🚫 Frikimaz: Búsqueda vintage bloqueada por política AGENTS.md ({query}).", level="warning")
+            return []
 
         search_term = query if query and query != "auto" else "masters of the universe"
         encoded = search_term.replace(" ", "+")
@@ -31,27 +36,38 @@ class FrikimazScraper(BaseScraper):
             self._log("🎭 Fallback: Iniciando Playwright...")
             offers = await self._scrape_all_pages_playwright(encoded)
 
-        self.items_scraped = len(offers)
-        self._log(f"📊 [{self.shop_name}] Total extraído: {len(offers)} ofertas.")
-        return offers
+        # Deduplicar por URL
+        seen_urls = set()
+        unique_offers: List[ScrapedOffer] = []
+        for o in offers:
+            if o.url not in seen_urls:
+                seen_urls.add(o.url)
+                unique_offers.append(o)
+
+        self.items_scraped = len(unique_offers)
+        self._log(f"📊 [{self.shop_name}] Total extraído: {len(unique_offers)} ofertas.")
+        return unique_offers
 
     # ------------------------------------------------------------------
     # STRATEGY 1: curl-cffi pagination
     # ------------------------------------------------------------------
     async def _scrape_all_pages_curl(self, encoded_query: str) -> List[ScrapedOffer]:
         offers: List[ScrapedOffer] = []
+        seen_urls = set()
 
         for page_num in range(1, self.max_pages + 1):
-            url = f"{self.search_base}{encoded_query}&page={page_num}"
+            url = f"{self.search_base}{encoded_query}&resultsPerPage=96&page={page_num}"
             html = await self._curl_get(url)
 
             if not html:
                 break
 
-            page_offers = self._parse_listing(html)
+            page_offers = [o for o in self._parse_listing(html) if o.url not in seen_urls]
             if not page_offers:
                 break
 
+            for o in page_offers:
+                seen_urls.add(o.url)
             offers.extend(page_offers)
             self._log(f"📄 [{self.shop_name}] Página {page_num}: {len(page_offers)} ofertas extraídas.")
 
@@ -72,6 +88,7 @@ class FrikimazScraper(BaseScraper):
         from playwright.async_api import async_playwright
 
         offers: List[ScrapedOffer] = []
+        seen_urls = set()
 
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
@@ -82,17 +99,19 @@ class FrikimazScraper(BaseScraper):
 
             try:
                 for page_num in range(1, self.max_pages + 1):
-                    url = f"{self.search_base}{encoded_query}&page={page_num}"
+                    url = f"{self.search_base}{encoded_query}&resultsPerPage=96&page={page_num}"
                     if not await self._safe_navigate(page, url):
                         break
 
                     await asyncio.sleep(2.0)
                     html = await page.content()
-                    page_offers = self._parse_listing(html)
+                    page_offers = [o for o in self._parse_listing(html) if o.url not in seen_urls]
 
                     if not page_offers:
                         break
 
+                    for o in page_offers:
+                        seen_urls.add(o.url)
                     offers.extend(page_offers)
                     self._log(f"📄 [{self.shop_name}] Página {page_num} [Playwright]: {len(page_offers)} ofertas extraídas.")
 
@@ -110,6 +129,25 @@ class FrikimazScraper(BaseScraper):
 
         return offers
 
+    @staticmethod
+    def _resolve_full_title(title_tag, img_tag, link: str) -> str:
+        """Evita títulos truncados de PrestaShop ('Figura Orko Cartoon...')."""
+        candidates = [
+            (title_tag.get("title") or "").strip(),
+            (img_tag.get("alt") or "").strip() if img_tag else "",
+            title_tag.get_text(strip=True),
+        ]
+        for cand in candidates:
+            if cand and not cand.endswith(("...", "…")):
+                return cand
+
+        # Fallback: reconstruir título legible desde el slug de la URL
+        slug = link.rstrip("/").split("/")[-1].split("?")[0]
+        slug = re.sub(r"\.html?$", "", slug, flags=re.I)
+        if slug and len(slug) > 5:
+            return slug.replace("-", " ").strip().title()
+        return next((c for c in candidates if c), "")
+
     # ------------------------------------------------------------------
     # HTML parsing
     # ------------------------------------------------------------------
@@ -124,7 +162,6 @@ class FrikimazScraper(BaseScraper):
                 title_tag = product.select_one("h2.h3.product-title a, .product-title a")
                 if not title_tag:
                     continue
-                name = title_tag.get_text(strip=True)
                 link = title_tag.get("href") or ""
                 if not link:
                     thumb = product.select_one("a.thumbnail.product-thumbnail")
@@ -134,22 +171,36 @@ class FrikimazScraper(BaseScraper):
                 if not link.startswith("http"):
                     link = f"{self.base_url}{link}"
 
+                # Image (se extrae antes para poder usar img['alt'] en títulos truncados)
+                img_url: Optional[str] = None
+                img_tag = None
+                thumb_block = product.select_one("a.thumbnail.product-thumbnail")
+                if thumb_block:
+                    img_tag = thumb_block.find("img")
+                    if img_tag:
+                        img_url = img_tag.get("data-src") or img_tag.get("src")
+                if not img_tag:
+                    img_tag = product.find("img")
+                    if img_tag:
+                        img_url = img_tag.get("data-src") or img_tag.get("src")
+                if img_url and img_url.startswith("/"):
+                    img_url = f"{self.base_url}{img_url}"
+
+                name = self._resolve_full_title(title_tag, img_tag, link)
+                if not name:
+                    continue
+
+                # Filtro en origen: vintage / Masterverse / Funko
+                low_check = f"{name} {link}".lower()
+                if check_is_vintage(name) or check_is_vintage(link) or "masterverse" in low_check or "funko" in low_check:
+                    continue
+
                 # Price
                 price_tag = product.select_one("span.price")
                 raw_price = price_tag.get_text(strip=True) if price_tag else "0"
                 price = self._normalize_price(raw_price)
                 if price == 0.0:
                     continue
-
-                # Image
-                img_url: Optional[str] = None
-                thumb_block = product.select_one("a.thumbnail.product-thumbnail")
-                if thumb_block:
-                    img_tag = thumb_block.find("img")
-                    if img_tag:
-                        img_url = img_tag.get("src") or img_tag.get("data-src")
-                if img_url and img_url.startswith("/"):
-                    img_url = f"{self.base_url}{img_url}"
 
                 # Availability — presence of out_of_stock flag = unavailable
                 is_available = not bool(

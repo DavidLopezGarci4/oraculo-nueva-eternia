@@ -1,9 +1,12 @@
 from typing import List, Optional
 import asyncio
+import json
 import logging
+import re
 from playwright.async_api import BrowserContext, Page
 from bs4 import BeautifulSoup
 
+from src.core.vintage_utils import check_is_vintage
 from src.infrastructure.scrapers.base import BaseScraper
 from src.infrastructure.scrapers.base import ScrapedOffer
 
@@ -13,12 +16,101 @@ logger = logging.getLogger(__name__)
 class PixelatoyScraper(BaseScraper):
     """
     Scraper for Pixelatoy (PrestaShop).
-    Uses 'itemprop' and specific PrestaShop selectors.
+    Fast curl-cffi primary path with automatic Playwright fallback, EAN extraction & stock text check.
     """
     def __init__(self):
         super().__init__(shop_name="Pixelatoy", base_url="https://www.pixelatoy.com/es/309-masters-del-universo")
 
     async def search(self, query: str = "auto") -> List[ScrapedOffer]:
+        if query and query.lower() not in ("auto", "*") and check_is_vintage(query):
+            self._log(f"🚫 Pixelatoy: Búsqueda vintage bloqueada por política AGENTS.md ({query}).", level="warning")
+            return []
+
+        if not query or query.lower() == "auto":
+            start_url = self.base_url
+        else:
+            start_url = f"https://www.pixelatoy.com/es/busqueda?s={query.replace(' ', '+')}"
+
+        seen_urls = set()
+        products = await self._search_curl(start_url, seen_urls)
+        if not products:
+            products = await self._search_playwright(start_url, seen_urls)
+
+        self._log(f"📊 [{self.shop_name}] Total extraído: {len(products)} ofertas.")
+        return products
+
+    @staticmethod
+    def _extract_ean_map(soup: BeautifulSoup) -> dict:
+        """Extrae mapeos URL -> EAN-13 desde JSON-LD embebido en el HTML si existe."""
+        ean_map = {}
+        for script in soup.find_all("script", type="application/ld+json"):
+            try:
+                data = json.loads(script.get_text(strip=True))
+                entries = data if isinstance(data, list) else [data]
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    items = []
+                    if entry.get("@type") == "ItemList":
+                        for pos in entry.get("itemListElement", []):
+                            it = pos.get("item") if isinstance(pos, dict) else None
+                            if isinstance(it, dict):
+                                items.append(it)
+                    elif entry.get("@type") == "Product":
+                        items.append(entry)
+                    for it in items:
+                        url = str(it.get("url") or "").strip()
+                        raw_ean = str(it.get("gtin13") or it.get("gtin") or it.get("ean") or "").strip()
+                        digits = re.sub(r"\D", "", raw_ean)
+                        if url and 8 <= len(digits) <= 14:
+                            ean_map[url] = digits
+            except Exception:
+                continue
+        return ean_map
+
+    async def _search_curl(self, start_url: str, seen_urls: set) -> List[ScrapedOffer]:
+        products: List[ScrapedOffer] = []
+        current_url = start_url
+        page_num = 1
+        max_pages = 10
+
+        while current_url and page_num <= max_pages:
+            html_content = await self._curl_get(current_url)
+            if not html_content:
+                break
+
+            soup = BeautifulSoup(html_content, 'html.parser')
+            items = soup.select('article.product-miniature, article.js-product-miniature, .product-miniature')
+            if not items:
+                break
+
+            ean_map = self._extract_ean_map(soup)
+            page_count = 0
+            for item in items:
+                prod = self._parse_html_item(item, ean_map=ean_map)
+                if prod and prod.url not in seen_urls:
+                    seen_urls.add(prod.url)
+                    products.append(prod)
+                    self.items_scraped += 1
+                    page_count += 1
+            self._log(f"📄 [{self.shop_name}] Página {page_num}: {page_count} ofertas extraídas.")
+
+            next_tag = soup.select_one('a.next.js-search-link, .pagination .next a, a#infinity-url')
+            if next_tag and next_tag.get('href') and 'javascript:void' not in next_tag.get('href'):
+                new_url = next_tag.get('href')
+                if new_url.startswith('/'):
+                    new_url = f"https://www.pixelatoy.com{new_url}"
+                if new_url == current_url or page_count == 0:
+                    break
+                current_url = new_url
+                page_num += 1
+                await asyncio.sleep(0.5)
+            else:
+                break
+
+        return products
+
+    async def _search_playwright(self, start_url: str, seen_urls: set) -> List[ScrapedOffer]:
         from playwright.async_api import async_playwright
         products: List[ScrapedOffer] = []
         
@@ -28,13 +120,7 @@ class PixelatoyScraper(BaseScraper):
             page = await context.new_page()
             
             try:
-                # Si el query es 'auto' o vacío, usamos la categoría MOTU por defecto solicitada por el usuario
-                if query.lower() == "auto" or not query:
-                    current_url = self.base_url
-                else:
-                    # Búsqueda directa por término
-                    current_url = f"https://www.pixelatoy.com/es/busqueda?s={query.replace(' ', '+')}"
-
+                current_url = start_url
                 page_num = 1
                 max_pages = 10 
                 
@@ -45,7 +131,6 @@ class PixelatoyScraper(BaseScraper):
                         break
                     
                     await self._handle_popups(page)
-                    # Forzar espera a que los items se rendericen (PrestaShop JoliSearch theme)
                     try:
                         await page.wait_for_selector("article.product-miniature", timeout=10000)
                     except:
@@ -58,30 +143,30 @@ class PixelatoyScraper(BaseScraper):
                     logger.info(f"[{self.spider_name}] Found {len(items)} items on page {page_num}")
                     
                     if not items:
-                        # Check if we are in "No results" page
                         if "mmm...eso de momento no lo tenemos" in html_content:
                             logger.info(f"[{self.spider_name}] No results message detected.")
                         self._log(f"📄 [{self.shop_name}] Página {page_num}: 0 ofertas extraídas.")
                         break
 
+                    ean_map = self._extract_ean_map(soup)
                     page_count = 0
                     for item in items:
-                        prod = self._parse_html_item(item)
-                        if prod:
+                        prod = self._parse_html_item(item, ean_map=ean_map)
+                        if prod and prod.url not in seen_urls:
+                            seen_urls.add(prod.url)
                             products.append(prod)
                             self.items_scraped += 1
                             page_count += 1
                     self._log(f"📄 [{self.shop_name}] Página {page_num}: {page_count} ofertas extraídas.")
                     
-                    # Pagination: PrestaShop .next.js-search-link
                     next_tag = soup.select_one('a.next.js-search-link, .pagination .next a, a#infinity-url')
                     if next_tag and next_tag.get('href') and 'javascript:void' not in next_tag.get('href'):
                         new_url = next_tag.get('href')
-                        if new_url == current_url: # Avoid infinite loops
+                        if new_url.startswith('/'):
+                            new_url = f"https://www.pixelatoy.com{new_url}"
+                        if new_url == current_url or page_count == 0:
                             break
                         current_url = new_url
-                        if current_url.startswith('/'):
-                            current_url = f"https://www.pixelatoy.com{current_url}"
                         page_num += 1
                     else:
                         break
@@ -93,25 +178,27 @@ class PixelatoyScraper(BaseScraper):
             finally:
                 await browser.close()
                 
-            self._log(f"📊 [{self.shop_name}] Total extraído: {len(products)} ofertas.")
-            return products
+        return products
 
-    def _parse_html_item(self, item) -> Optional[ScrapedOffer]:
+    def _parse_html_item(self, item, ean_map: Optional[dict] = None) -> Optional[ScrapedOffer]:
         try:
             # 1. Link & Name
             a_tag = item.select_one('.product-title a, h3.product-title a, a.product-thumbnail')
             if not a_tag: return None
             
             link = a_tag.get('href')
-            # Extract name from title or h3 or img alt
             name_tag = item.select_one('.product-title, h3.product-title')
-            name = name_tag.get_text(strip=True) if name_tag else ""
+            raw_name = name_tag.get_text(strip=True) if name_tag else ""
+            title_attr = (a_tag.get('title') or '').strip()
+            name = title_attr if (raw_name.endswith(('...', '…')) and title_attr) else raw_name
             
             if not name:
                 img_alt = item.select_one('img')
                 name = img_alt.get('alt', '').strip() if img_alt else ""
             
             if not name or not link: return None
+            if check_is_vintage(name) or "masterverse" in name.lower():
+                return None
             
             if link and link.startswith('/'):
                  link = f"https://www.pixelatoy.com{link}"
@@ -121,19 +208,16 @@ class PixelatoyScraper(BaseScraper):
             price_span = item.select_one('.product-price, span.product-price, span.price')
             
             if price_span:
-                # Try attribute first (very reliable for EUR content)
                 if price_span.has_attr('content'):
                     try:
                         price_val = float(price_span['content'].replace(',', '.'))
                     except:
                         pass
                 
-                # Fallback to text cleaning
                 if price_val == 0.0:
                     raw_text = price_span.get_text(strip=True)
                     price_val = self._normalize_price(raw_text)
             
-            # Additional meta check
             if price_val == 0.0:
                  meta_price = item.select_one('meta[itemprop="price"]')
                  if meta_price and meta_price.has_attr('content'):
@@ -145,11 +229,14 @@ class PixelatoyScraper(BaseScraper):
             if price_val == 0.0:
                 return None
 
-            # 3. Availability
+            # 3. Availability (clases CSS + texto)
             is_avl = True
-            # Pixelatoy uses 'product-unavailable' class or 'Agotado' text
             if item.select_one('.product-unavailable, .out-of-stock'):
                 is_avl = False
+            else:
+                item_txt = item.get_text(" ", strip=True).lower()
+                if any(t in item_txt for t in ("agotado", "sin stock", "no disponible", "sin existencias")):
+                    is_avl = False
             
             # 4. Image
             img_tag = item.select_one('img')
@@ -159,6 +246,17 @@ class PixelatoyScraper(BaseScraper):
                  if img_url and img_url.startswith('/'):
                      img_url = f"https://www.pixelatoy.com{img_url}"
 
+            # 5. EAN (JSON-LD map o atributo data-ean / gtin)
+            ean_val = ean_map.get(link) if ean_map else None
+            if not ean_val:
+                for attr in ("data-ean", "data-ean13", "data-gtin"):
+                    cand = item.get(attr)
+                    if cand:
+                        digits = re.sub(r"\D", "", str(cand))
+                        if 8 <= len(digits) <= 14:
+                            ean_val = digits
+                            break
+
             return ScrapedOffer(
                 product_name=name,
                 price=price_val,
@@ -166,7 +264,8 @@ class PixelatoyScraper(BaseScraper):
                 url=link,
                 shop_name=self.spider_name,
                 is_available=is_avl,
-                image_url=img_url
+                image_url=img_url,
+                ean=ean_val,
             )
         except Exception as e:
             logger.warning(f"[{self.spider_name}] Item parsing error: {e}")

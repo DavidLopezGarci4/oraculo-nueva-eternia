@@ -5,6 +5,7 @@ import random
 from playwright.async_api import BrowserContext, Page
 from bs4 import BeautifulSoup
 
+from src.core.vintage_utils import check_is_vintage
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -12,9 +13,8 @@ logger = logging.getLogger(__name__)
 class Time4ActionToysDEScraper(BaseScraper):
     """
     Scraper for Time4ActionToys.de (Germany - Specialized Action Figures Shop).
-    Phase 8.4b: Advanced Expansion.
-    Pagination: ?p=1, ?p=2, etc.
-    Uses Shopware-style product structure.
+    Fast curl-cffi primary path with automatic Playwright fallback, dedup pagination stop,
+    Masterverse/vintage filtering & image_url extraction.
     """
     def __init__(self):
         super().__init__(
@@ -23,8 +23,60 @@ class Time4ActionToysDEScraper(BaseScraper):
         )
 
     async def search(self, query: str = "auto") -> List[ScrapedOffer]:
+        seen_urls = set()
+        products = await self._search_curl(seen_urls)
+        if not products:
+            products = await self._search_playwright(seen_urls)
+
+        self._log(f"📊 [{self.shop_name}] Total extraído: {len(products)} ofertas.")
+        return products
+
+    async def _search_curl(self, seen_urls: set) -> List[ScrapedOffer]:
+        products: List[ScrapedOffer] = []
+        max_pages = 10
+
+        for page_num in range(1, max_pages + 1):
+            current_url = f"{self.base_url}?p={page_num}"
+            html_content = await self._curl_get(current_url)
+            if not html_content:
+                break
+
+            soup = BeautifulSoup(html_content, 'html.parser')
+            items = soup.select('.product-box, .product--box, .product-card, article.product')
+            if not items:
+                items = soup.select('[class*="product"], .cms-listing-col')
+            if not items:
+                self._log(f"📄 [{self.shop_name}] Página {page_num}: 0 ofertas extraídas.")
+                break
+
+            page_count = 0
+            new_urls_on_page = 0
+            for item in items:
+                a_tag = item.select_one('a[href]')
+                raw_href = a_tag.get('href') if a_tag else None
+                if raw_href:
+                    norm_href = raw_href if raw_href.startswith('http') else f"https://time4actiontoys.de{raw_href}"
+                    if norm_href in seen_urls:
+                        continue
+                    seen_urls.add(norm_href)
+                    new_urls_on_page += 1
+
+                prod = self._parse_item(item)
+                if prod:
+                    products.append(prod)
+                    self.items_scraped += 1
+                    page_count += 1
+            self._log(f"📄 [{self.shop_name}] Página {page_num}: {page_count} ofertas extraídas.")
+
+            if new_urls_on_page == 0:
+                break
+
+            await asyncio.sleep(0.5)
+
+        return products
+
+    async def _search_playwright(self, seen_urls: set) -> List[ScrapedOffer]:
         from playwright.async_api import async_playwright
-        
         products: List[ScrapedOffer] = []
         
         async with async_playwright() as p:
@@ -39,9 +91,7 @@ class Time4ActionToysDEScraper(BaseScraper):
                 max_pages = 10
                 
                 while page_num <= max_pages:
-                    # Time4ActionToys uses ?p=1 format for pagination
                     current_url = f"{self.base_url}?p={page_num}"
-                    
                     logger.info(f"[{self.spider_name}] Scraping page {page_num}: {current_url}")
                     
                     if not await self._safe_navigate(page, current_url):
@@ -52,9 +102,7 @@ class Time4ActionToysDEScraper(BaseScraper):
                     html_content = await page.content()
                     soup = BeautifulSoup(html_content, 'html.parser')
                     
-                    # Shopware-style product structure
                     items = soup.select('.product-box, .product--box, .product-card, article.product')
-                    
                     if not items:
                         items = soup.select('[class*="product"], .cms-listing-col')
                     
@@ -65,13 +113,26 @@ class Time4ActionToysDEScraper(BaseScraper):
                         break
                     
                     page_count = 0
+                    new_urls_on_page = 0
                     for item in items:
+                        a_tag = item.select_one('a[href]')
+                        raw_href = a_tag.get('href') if a_tag else None
+                        if raw_href:
+                            norm_href = raw_href if raw_href.startswith('http') else f"https://time4actiontoys.de{raw_href}"
+                            if norm_href in seen_urls:
+                                continue
+                            seen_urls.add(norm_href)
+                            new_urls_on_page += 1
+
                         prod = self._parse_item(item)
                         if prod:
                             products.append(prod)
                             self.items_scraped += 1
                             page_count += 1
                     self._log(f"📄 [{self.shop_name}] Página {page_num}: {page_count} ofertas extraídas.")
+
+                    if new_urls_on_page == 0:
+                        break
                     
                     page_num += 1
                         
@@ -82,7 +143,6 @@ class Time4ActionToysDEScraper(BaseScraper):
             finally:
                 await browser.close()
                 
-        self._log(f"📊 [{self.shop_name}] Total extraído: {len(products)} ofertas.")
         return products
 
     def _parse_item(self, item) -> Optional[ScrapedOffer]:
@@ -95,53 +155,41 @@ class Time4ActionToysDEScraper(BaseScraper):
             if not link.startswith('http'):
                 link = f"https://time4actiontoys.de{link}"
             
-            # Title: Shopware uses .product-name or .product--title
             title_tag = item.select_one('.product-name, .product--title, .product-title, h2, h3')
             name = title_tag.get_text(strip=True) if title_tag else a_tag.get('title', '')
             
             if not name or len(name) < 5:
                 return None
+
+            low_name = name.lower()
+            if check_is_vintage(name) or "masterverse" in low_name or "funko" in low_name:
+                return None
             
-            # Price: German format 12,95 €
-            # Phase 11.2: Avoid concatenating list price with real price
             price_tag = item.select_one('.product-price, .product--price, .price')
             price_val = 0.0
             if price_tag:
-                # If there's a discounted price, we must remove the 'list-price' part
-                # to avoid strings like "14,9928,99"
                 list_price_tag = price_tag.select_one('.list-price')
                 if list_price_tag:
                     list_price_tag.decompose()
-                
                 price_val = self._normalize_price(price_tag.get_text(strip=True))
             
             if price_val == 0.0:
                 return None
+
+            img_url: Optional[str] = None
+            img_tag = item.select_one('img')
+            if img_tag:
+                cand = img_tag.get('data-src') or img_tag.get('src')
+                if cand and not cand.startswith('data:'):
+                    img_url = cand if cand.startswith('http') else f"https://time4actiontoys.de{cand}"
             
-            # Availability
             is_avl = True
-            
-            # Common Shopware classes for out of stock
             if item.select_one('.is--not-available, .out-of-stock, .sold-out'):
                 is_avl = False
             
-            # [3OX] Time4ActionToys Specific: Pre-order and stock text checks
-            # We check the whole item text for German indicators
             item_text = item.get_text(strip=True).lower()
-            
-            # "Vorbestellung" = Pre-order
-            # "Erscheint am" = Appears on (Future date)
-            # "Nicht lieferbar" = Not deliverable
             if any(term in item_text for term in ["vorbestellung", "erscheint am", "nicht lieferbar", "ausverkauft"]):
                 is_avl = False
-            
-            # Shopware listing button check
-            btn = item.select_one('.buy-btn, .product--action, button')
-            if btn and "details" in btn.get_text(strip=True).lower():
-                # If the button says "Details" instead of "To cart", it's usually not in stock
-                # but this might be too aggressive for Shopware. Let's use it as a hint
-                # combined with the text check above.
-                pass
             
             return ScrapedOffer(
                 product_name=name,
@@ -149,6 +197,7 @@ class Time4ActionToysDEScraper(BaseScraper):
                 currency="EUR",
                 url=link,
                 shop_name=self.spider_name,
+                image_url=img_url,
                 is_available=is_avl
             )
         except Exception as e:

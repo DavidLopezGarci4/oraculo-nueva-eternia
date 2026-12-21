@@ -4,6 +4,7 @@ import re
 from typing import List, Optional
 from bs4 import BeautifulSoup
 
+from src.core.vintage_utils import check_is_vintage
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -15,6 +16,11 @@ class LaMansionDelTerrorScraper(BaseScraper):
     curl-cffi fast path; Playwright fallback.
     """
 
+    AUTO_QUERIES = [
+        "masters of the universe origins",
+        "turtles of grayskull",
+    ]
+
     def __init__(self):
         super().__init__(shop_name="LaMansionDelTerror", base_url="https://lamansiondelterror.es")
         self.search_base = "https://lamansiondelterror.es/es/busqueda?q="
@@ -22,23 +28,30 @@ class LaMansionDelTerrorScraper(BaseScraper):
     async def search(self, query: str) -> List[ScrapedOffer]:
         self._log(f"🕵️‍♂️ Iniciando búsqueda en La Mansión del Terror para: {query}")
 
-        search_term = query if query and query != "auto" else "masters of the universe origins"
-        encoded = search_term.replace(" ", "+")
+        if query and query != "auto" and check_is_vintage(query):
+            self._log(f"🚫 LaMansionDelTerror: Búsqueda vintage bloqueada por política AGENTS.md ({query}).", level="warning")
+            return []
 
-        offers = await self._scrape_all_pages_curl(encoded)
+        terms = list(self.AUTO_QUERIES) if not query or query == "auto" else [query]
+        all_offers: List[ScrapedOffer] = []
+        seen_urls = set()
 
-        if not offers:
-            self._log("🎭 Fallback: Iniciando Playwright...")
-            offers = await self._scrape_all_pages_playwright(encoded)
+        for search_term in terms:
+            encoded = search_term.replace(" ", "+")
+            offers = await self._scrape_all_pages_curl(encoded, seen_urls)
+            if not offers:
+                self._log("🎭 Fallback: Iniciando Playwright...")
+                offers = await self._scrape_all_pages_playwright(encoded, seen_urls)
+            all_offers.extend(offers)
 
-        self.items_scraped = len(offers)
-        self._log(f"📊 [{self.shop_name}] Total extraído: {len(offers)} ofertas.")
-        return offers
+        self.items_scraped = len(all_offers)
+        self._log(f"📊 [{self.shop_name}] Total extraído: {len(all_offers)} ofertas.")
+        return all_offers
 
     # ------------------------------------------------------------------
     # STRATEGY 1: curl-cffi pagination
     # ------------------------------------------------------------------
-    async def _scrape_all_pages_curl(self, encoded_query: str) -> List[ScrapedOffer]:
+    async def _scrape_all_pages_curl(self, encoded_query: str, seen_urls: set) -> List[ScrapedOffer]:
         offers: List[ScrapedOffer] = []
 
         for page_num in range(1, self.max_pages + 1):
@@ -48,10 +61,12 @@ class LaMansionDelTerrorScraper(BaseScraper):
             if not html:
                 break
 
-            page_offers = self._parse_listing(html)
+            page_offers = [o for o in self._parse_listing(html) if o.url not in seen_urls]
             if not page_offers:
                 break
 
+            for o in page_offers:
+                seen_urls.add(o.url)
             offers.extend(page_offers)
             self._log(f"📄 [{self.shop_name}] Página {page_num}: {len(page_offers)} ofertas en stock extraídas.")
 
@@ -78,7 +93,7 @@ class LaMansionDelTerrorScraper(BaseScraper):
     # ------------------------------------------------------------------
     # STRATEGY 2: Playwright fallback
     # ------------------------------------------------------------------
-    async def _scrape_all_pages_playwright(self, encoded_query: str) -> List[ScrapedOffer]:
+    async def _scrape_all_pages_playwright(self, encoded_query: str, seen_urls: set) -> List[ScrapedOffer]:
         from playwright.async_api import async_playwright
 
         offers: List[ScrapedOffer] = []
@@ -98,11 +113,13 @@ class LaMansionDelTerrorScraper(BaseScraper):
 
                     await asyncio.sleep(2.0)
                     html = await page.content()
-                    page_offers = self._parse_listing(html)
+                    page_offers = [o for o in self._parse_listing(html) if o.url not in seen_urls]
 
                     if not page_offers:
                         break
 
+                    for o in page_offers:
+                        seen_urls.add(o.url)
                     offers.extend(page_offers)
                     self._log(f"📄 [{self.shop_name}] Página {page_num} [Playwright]: {len(page_offers)} ofertas en stock extraídas.")
 
@@ -135,7 +152,7 @@ class LaMansionDelTerrorScraper(BaseScraper):
     # ------------------------------------------------------------------
     def _parse_listing(self, html: str) -> List[ScrapedOffer]:
         soup = BeautifulSoup(html, "html.parser")
-        products = soup.select(".product")
+        products = soup.select("main .product, .products .product, .product-grid .product") or soup.select(".product")
         offers: List[ScrapedOffer] = []
 
         for product in products:
@@ -167,6 +184,8 @@ class LaMansionDelTerrorScraper(BaseScraper):
                 if not title_tag:
                     continue
                 name = title_tag.get_text(strip=True)
+                if not name or check_is_vintage(name) or "masterverse" in name.lower():
+                    continue
                 link = title_tag.get("href") or ""
                 if not link:
                     continue

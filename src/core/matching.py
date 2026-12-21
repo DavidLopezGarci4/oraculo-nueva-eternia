@@ -21,12 +21,12 @@ class SmartMatcher:
         Punto de entrada único y centralizado para el matching.
         Aplica la política de Veto: Python siempre tiene la última palabra sobre identidades.
         """
-        # --- PRIORIDAD 1: EAN/GTIN (Innegable) ---
+        # --- PRIORIDAD 1: EAN/GTIN/UPC (Innegable; normaliza ceros a la izquierda para EAN-13 <-> UPC-12) ---
         if db_ean and scraped_ean:
-            clean_db = re.sub(r'[^0-9]', '', str(db_ean))
-            clean_scraped = re.sub(r'[^0-9]', '', str(scraped_ean))
-            if clean_db == clean_scraped and len(clean_db) >= 8:
-                return True, 1.0, f"Perfect EAN Match: {db_ean}"
+            clean_db = re.sub(r'[^0-9]', '', str(db_ean)).lstrip('0')
+            clean_scraped = re.sub(r'[^0-9]', '', str(scraped_ean)).lstrip('0')
+            if clean_db and clean_db == clean_scraped and len(clean_db) >= 8:
+                return True, 1.0, f"Perfect EAN/UPC Match: {db_ean}"
 
         # Preparación de datos DB (Unificamos Nombre + Subcategoría para máxima precisión)
         db_full_name = f"{product_name} {sub_category or ''}".strip()

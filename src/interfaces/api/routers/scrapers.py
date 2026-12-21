@@ -248,6 +248,7 @@ def run_scraper_task(
                     for s in spiders_to_run
                     if s.shop_name not in failed_spiders
                     and getattr(s, "blocked", False) is not True
+                    and getattr(s, "is_partial_scan", False) is not True
                     and per_shop_counts.get(s.shop_name, 0) > 0
                 ]
                 new_items = pipeline.update_database(

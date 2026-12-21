@@ -39,7 +39,7 @@ class SmythsToysScraper(BaseScraper):
 
     DEFAULT_MASTERS_SEARCH_URL = (
         "https://www.smythstoys.com/de/de-de/search"
-        "?text=MASTERS&brands=%5B%22Mattel%22%2C%22WWE%22%5D&page=2"
+        "?text=MASTERS&brands=%5B%22Mattel%22%5D&page=2"
     )
 
     def __init__(self):
@@ -208,6 +208,19 @@ class SmythsToysScraper(BaseScraper):
             found = shutil.which(cmd)
             if found:
                 return found
+
+        # Fallback: detectar el Chromium instalado por Playwright (Linux/CI y Windows)
+        import glob
+        pw_patterns = [
+            os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome"),
+            os.path.expanduser("~/.cache/ms-playwright/chromium_headless_shell-*/chrome-linux*/headless_shell"),
+            os.path.expandvars(r"%LOCALAPPDATA%\ms-playwright\chromium-*\chrome-win*\chrome.exe"),
+        ]
+        for pattern in pw_patterns:
+            matches = sorted(glob.glob(pattern), reverse=True)
+            for m in matches:
+                if os.path.exists(m):
+                    return m
         return None
 
     async def _fetch_browser_cookies_via_ws(self, ws_url: str) -> Dict[str, str]:
@@ -370,10 +383,11 @@ class SmythsToysScraper(BaseScraper):
         products: List[ScrapedOffer] = []
         seen_urls = set()
         
-        # Parámetros de evasión de ScraperAPI
+        # Parámetros de evasión de ScraperAPI (evitando doble codificación en brands)
+        target_url = self._resolve_target_url(query)
         params_sa = {
             "api_key": scraperapi_key,
-            "url": self.search_url,
+            "url": target_url,
             "country_code": "de",
             "premium": "true",
             "render": "true"
@@ -424,7 +438,6 @@ class SmythsToysScraper(BaseScraper):
         name = re.sub(r"(?i)\d+%\b", "", name)
         name = re.sub(r"(?i)\bvorheriger\s+verkaufspreis\b", "", name)
         name = re.sub(r"(?i)exklusiv", "", name)
-        name = re.sub(r"(?i)masters\s+of\s+the\s+universe", "", name)
         name = re.sub(r"\s+", " ", name).strip()
         return name.strip("-,. ")
 
@@ -534,6 +547,21 @@ class SmythsToysScraper(BaseScraper):
             if isinstance(img_url, str) and img_url.startswith("/"):
                 img_url = f"https://www.smythstoys.com{img_url}"
 
+            # EAN / GTIN si está disponible en __NUXT_DATA__
+            ean_val: Optional[str] = None
+            for ean_cand in (
+                obj.get("ean"),
+                obj.get("gtin"),
+                obj.get("barcode"),
+                meta.get("ean") if isinstance(meta, dict) else None,
+                meta.get("gtin") if isinstance(meta, dict) else None,
+            ):
+                if ean_cand is not None:
+                    s_ean = re.sub(r"\D", "", str(ean_cand))
+                    if 8 <= len(s_ean) <= 14:
+                        ean_val = s_ean
+                        break
+
             # Disponibilidad
             is_avl = True
             stock_info = obj.get("stock")
@@ -552,6 +580,7 @@ class SmythsToysScraper(BaseScraper):
                     url=full_url,
                     shop_name="SmythsToys",
                     image_url=img_url if isinstance(img_url, str) else None,
+                    ean=ean_val,
                     is_available=is_avl,
                 )
             )
@@ -679,9 +708,12 @@ class SmythsToysScraper(BaseScraper):
             if any(term in txt_lower for term in ["nicht lieferbar", "ausverkauft", "vorübergehend nicht auf lager", "vorbestellung"]):
                 is_avl = False
                 
+            if price_val <= 0:
+                continue
+
             parsed_offers.append(ScrapedOffer(
                 product_name=name,
-                price=price_val if price_val > 0 else 19.99,
+                price=price_val,
                 currency="EUR",
                 url=full_url,
                 shop_name="SmythsToys",

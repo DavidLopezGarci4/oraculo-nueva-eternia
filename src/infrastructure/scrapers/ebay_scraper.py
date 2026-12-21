@@ -134,7 +134,7 @@ class EbayScraper(BaseScraper):
                 "_from=R40",
                 "LH_BIN=1",
                 "LH_ItemCondition=3",
-                "LH_PrefLoc=1",  # España solo
+                "LH_PrefLoc=3",  # Unión Europea (sin aduanas, más cobertura)
                 "_sop=10",       # Recién listados
                 "_ipg=240",
                 "rt=nc"
@@ -345,13 +345,23 @@ class EbayScraper(BaseScraper):
                 if check_is_vintage(title):
                     continue
 
+                # Envío y precio total
+                ship_el = item.select_one(".s-item__shipping, .s-card__shipping, .s-item__logisticsCost, .su-styled-text.secondary.large")
+                ship_text = ship_el.get_text().lower() if ship_el else ""
+                shipping_price = 0.0
+                if ship_text and "gratis" not in ship_text and "free" not in ship_text:
+                    shipping_price = self._normalize_price(ship_text)
+                total_price = float(price + shipping_price)
+
                 # Imagen
                 img_el = item.select_one(".s-item__image-img, .s-card__image-img, img")
-                image_url = img_el.get("src") if img_el else None
+                image_url = (img_el.get("data-src") or img_el.get("src")) if img_el else None
 
                 offers.append(ScrapedOffer(
                     product_name=title,
                     price=price,
+                    shipping_price=shipping_price,
+                    total_price=total_price,
                     url=url,
                     shop_name=self.shop_name,
                     image_url=image_url,

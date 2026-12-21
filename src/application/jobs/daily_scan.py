@@ -338,7 +338,11 @@ async def run_daily_scan(progress_callback=None):
                                         logger.warning(f"⚠️ Scraper {scraper.spider_name} does not implement _scrape_detail for deep harvest.")
 
                         pipeline.log_callback = update_task_log
-                        allow_deact = (query == "auto") and not bool(getattr(scraper, "blocked", False))
+                        allow_deact = (
+                            (query == "auto")
+                            and not bool(getattr(scraper, "blocked", False))
+                            and not bool(getattr(scraper, "is_partial_scan", False))
+                        )
                         new_items_found = pipeline.update_database(
                             offers,
                             shop_names=[scraper.shop_name],

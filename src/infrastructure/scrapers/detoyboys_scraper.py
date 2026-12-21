@@ -4,6 +4,7 @@ import logging
 from playwright.async_api import BrowserContext, Page
 from bs4 import BeautifulSoup
 
+from src.core.vintage_utils import check_is_vintage
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -11,7 +12,7 @@ logger = logging.getLogger(__name__)
 class DeToyboysNLScraper(BaseScraper):
     """
     Scraper for De Toyboys (Netherlands) - European MOTU Collector Shop.
-    Phase 8.4: Expansión Continental.
+    Fast curl-cffi primary path with automatic Playwright fallback, dedup guard & image_url.
     """
     def __init__(self):
         super().__init__(
@@ -23,8 +24,61 @@ class DeToyboysNLScraper(BaseScraper):
         """
         Executes the scraping logic for De Toyboys.
         """
+        seen_urls = set()
+        products = await self._search_curl(seen_urls)
+        if not products:
+            products = await self._search_playwright(seen_urls)
+
+        self._log(f"📊 [{self.shop_name}] Total extraído: {len(products)} ofertas.")
+        return products
+
+    async def _search_curl(self, seen_urls: set) -> List[ScrapedOffer]:
+        products: List[ScrapedOffer] = []
+        current_url = self.base_url
+        page_num = 1
+        max_pages = min(self.max_pages, 10)
+
+        while current_url and page_num <= max_pages:
+            html_content = await self._curl_get(current_url)
+            if not html_content:
+                break
+
+            soup = BeautifulSoup(html_content, 'html.parser')
+            items = soup.select('li.ajax_block_product, .product-miniature, .product-card')
+            if not items:
+                items = soup.select('[data-product-id], .product, li.product')
+            if not items:
+                break
+
+            page_count = 0
+            for item in items:
+                prod = self._parse_item(item)
+                if prod and prod.url not in seen_urls:
+                    seen_urls.add(prod.url)
+                    products.append(prod)
+                    self.items_scraped += 1
+                    page_count += 1
+            self._log(f"📄 [{self.shop_name}] Página {page_num}: {page_count} ofertas extraídas.")
+
+            if page_count == 0:
+                break
+
+            next_btn = soup.select_one('li.pagination_next a, a.next, [rel="next"], .pagination__next')
+            if next_btn and next_btn.get('href'):
+                next_href = next_btn.get('href')
+                next_url = next_href if next_href.startswith('http') else f"https://detoyboys.nl{next_href}"
+                if next_url == current_url:
+                    break
+                current_url = next_url
+                page_num += 1
+                await asyncio.sleep(0.5)
+            else:
+                break
+
+        return products
+
+    async def _search_playwright(self, seen_urls: set) -> List[ScrapedOffer]:
         from playwright.async_api import async_playwright
-        
         products: List[ScrapedOffer] = []
         
         async with async_playwright() as p:
@@ -49,11 +103,8 @@ class DeToyboysNLScraper(BaseScraper):
                     html_content = await page.content()
                     soup = BeautifulSoup(html_content, 'html.parser')
                     
-                    # De Toyboys uses standard PrestaShop / Modern WooCommerce patterns
                     items = soup.select('li.ajax_block_product, .product-miniature, .product-card')
-                    
                     if not items:
-                        # Fallback: generic product listing
                         items = soup.select('[data-product-id], .product, li.product')
                     
                     logger.info(f"[{self.spider_name}] Found {len(items)} items on page {page_num}")
@@ -61,17 +112,23 @@ class DeToyboysNLScraper(BaseScraper):
                     page_count = 0
                     for item in items:
                         prod = self._parse_item(item)
-                        if prod:
+                        if prod and prod.url not in seen_urls:
+                            seen_urls.add(prod.url)
                             products.append(prod)
                             self.items_scraped += 1
                             page_count += 1
                     self._log(f"📄 [{self.shop_name}] Página {page_num}: {page_count} ofertas extraídas.")
+
+                    if page_count == 0:
+                        break
                     
-                    # Pagination: Standard PrestaShop .pagination_next
                     next_btn = soup.select_one('li.pagination_next a, a.next, [rel="next"], .pagination__next')
                     if next_btn and next_btn.get('href'):
                         next_href = next_btn.get('href')
-                        current_url = next_href if next_href.startswith('http') else f"https://detoyboys.nl{next_href}"
+                        next_url = next_href if next_href.startswith('http') else f"https://detoyboys.nl{next_href}"
+                        if next_url == current_url:
+                            break
+                        current_url = next_url
                         page_num += 1
                     else:
                         break
@@ -83,12 +140,10 @@ class DeToyboysNLScraper(BaseScraper):
             finally:
                 await browser.close()
                 
-        self._log(f"📊 [{self.shop_name}] Total extraído: {len(products)} ofertas.")
         return products
 
     def _parse_item(self, item) -> Optional[ScrapedOffer]:
         try:
-            # Find link
             a_tag = item.select_one('a[href]') or item
             link = a_tag.get('href') if hasattr(a_tag, 'get') else None
             
@@ -98,11 +153,11 @@ class DeToyboysNLScraper(BaseScraper):
             if not link.startswith('http'):
                 link = f"https://detoyboys.nl{link}"
             
-            # Find name
             title_tag = item.select_one('a.product-name, .product-title, .product-name, h2, h3, .title')
             name = title_tag.get_text(strip=True) if title_tag else "Unknown"
+            if check_is_vintage(name) or "masterverse" in name.lower():
+                return None
             
-            # Find price
             price_tag = item.select_one('span.price.product-price, .price, .product-price, [data-price]')
             price_val = 0.0
             if price_tag:
@@ -110,13 +165,18 @@ class DeToyboysNLScraper(BaseScraper):
             
             if price_val == 0.0:
                 return None
+
+            img_url: Optional[str] = None
+            img_tag = item.select_one('img')
+            if img_tag:
+                cand = img_tag.get('data-src') or img_tag.get('src')
+                if cand and not cand.startswith('data:'):
+                    img_url = cand if cand.startswith('http') else f"https://detoyboys.nl{cand}"
             
-            # Availability: Selector + Text Analysis
             is_avl = True
             if item.select_one('.out-of-stock, .sold-out, .unavailable, .product-unavailable'):
                 is_avl = False
             
-            # Text based check
             item_text = item.get_text(strip=True).lower()
             if any(term in item_text for term in ["sold out", "out of stock", "no disponible", "unavailable", "coming soon"]):
                 is_avl = False
@@ -127,6 +187,7 @@ class DeToyboysNLScraper(BaseScraper):
                 currency="EUR",
                 url=link,
                 shop_name=self.spider_name,
+                image_url=img_url,
                 is_available=is_avl
             )
         except Exception as e:

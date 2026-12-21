@@ -166,7 +166,7 @@ class BixotoScraper(BaseScraper):
                             is_available=True,
                             image_url=img_url,
                             ean=ean,
-                            shipping_price=3.99,
+                            shipping_price=0.0 if price_val >= 69.0 else 3.99,
                             source_type="Retail",
                             sale_type="Retail"
                         )
@@ -361,7 +361,7 @@ class BixotoScraper(BaseScraper):
                         is_available=is_avl,
                         image_url=img_url,
                         ean=ean,
-                        shipping_price=3.99,
+                        shipping_price=0.0 if price_val >= 69.0 else 3.99,
                         source_type="Retail",
                         sale_type="Retail",
                     )
@@ -383,47 +383,56 @@ class BixotoScraper(BaseScraper):
 
         offers: List[ScrapedOffer] = []
         headers = {**self._get_random_header(), "Accept": "application/json"}
+        max_json_pages = 5
 
         try:
             async with AsyncSession(impersonate="chrome124") as session:
                 for idx, term in enumerate(terms, start=1):
                     if self.blocked:
                         break
-                    resp = await session.get(
-                        "https://bixoto.com/es/__data.json",
-                        params={"search": term, "brands": "mattel"},
-                        headers=headers,
-                        timeout=25,
-                    )
-                    if resp.status_code in (403, 429):
-                        self.blocked = True
-                        self._log(
-                            f"🛡️ [{self.spider_name}] Bloqueo HTTP {resp.status_code} en __data.json.",
-                            level="warning",
+                    for page_num in range(1, max_json_pages + 1):
+                        if self.blocked:
+                            break
+                        params = {"search": term, "brands": "mattel"}
+                        if page_num > 1:
+                            params["page"] = page_num
+                        resp = await session.get(
+                            "https://bixoto.com/es/__data.json",
+                            params=params,
+                            headers=headers,
+                            timeout=25,
                         )
-                        break
-                    if resp.status_code != 200:
-                        self._log(
-                            f"⚠️ [{self.spider_name}] __data.json devolvió HTTP {resp.status_code} para '{term}'.",
-                            level="warning",
-                        )
-                        continue
+                        if resp.status_code in (403, 429):
+                            self.blocked = True
+                            self._log(
+                                f"🛡️ [{self.spider_name}] Bloqueo HTTP {resp.status_code} en __data.json.",
+                                level="warning",
+                            )
+                            break
+                        if resp.status_code != 200:
+                            self._log(
+                                f"⚠️ [{self.spider_name}] __data.json devolvió HTTP {resp.status_code} para '{term}' (pág {page_num}).",
+                                level="warning",
+                            )
+                            break
 
-                    try:
-                        payload = resp.json()
-                    except Exception as json_err:
-                        self._log(
-                            f"⚠️ [{self.spider_name}] Error parseando JSON SvelteKit para '{term}': {json_err}",
-                            level="warning",
-                        )
-                        continue
+                        try:
+                            payload = resp.json()
+                        except Exception as json_err:
+                            self._log(
+                                f"⚠️ [{self.spider_name}] Error parseando JSON SvelteKit para '{term}' (pág {page_num}): {json_err}",
+                                level="warning",
+                            )
+                            break
 
-                    batch = self._parse_sveltekit_json(payload, seen_urls)
-                    offers.extend(batch)
-                    self._log(
-                        f"📄 [{self.spider_name}] [API SvelteKit] Consulta {idx}/{len(terms)}: {len(batch)} ofertas nuevas."
-                    )
-                    await self._random_sleep(0.3, 0.8)
+                        batch = self._parse_sveltekit_json(payload, seen_urls)
+                        offers.extend(batch)
+                        self._log(
+                            f"📄 [{self.spider_name}] [API SvelteKit] Consulta {idx}/{len(terms)} (pág {page_num}): {len(batch)} ofertas nuevas."
+                        )
+                        if not batch:
+                            break
+                        await self._random_sleep(0.3, 0.8)
         except Exception as e:
             self._log(f"⚠️ [{self.spider_name}] Error en API SvelteKit: {e}", level="warning")
 

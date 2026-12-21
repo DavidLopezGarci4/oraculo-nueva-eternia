@@ -57,6 +57,7 @@ class ScrapedOffer(BaseModel):
     # Phase 42: Price Intelligence (Research-backed)
     shipping_price: Optional[float] = 0.0
     total_price: Optional[float] = None
+    asin: Optional[str] = None
 
 class BaseScraper(ABC):
     """
@@ -70,6 +71,7 @@ class BaseScraper(ABC):
         self.items_scraped = 0
         self.errors = 0
         self.blocked = False
+        self.is_partial_scan = False
         self.audit_logger = None # Optional AuditLogger injection
         self.log_callback = None # Function(str) to bridge logs to UI
         self.max_pages = 100  # Default max pages to crawl
@@ -181,9 +183,12 @@ class BaseScraper(ABC):
         try:
             # Remove currency symbols and spaces
             txt = re.sub(r'[^0-9,.]', '', raw_price_text)
-            # Handle European comma as decimal
+            # Handle European / US thousands + decimal separators
             if ',' in txt and '.' in txt:
-                txt = txt.replace(',', '') # 1,234.56 -> 1234.56
+                if txt.rfind(',') > txt.rfind('.'):
+                    txt = txt.replace('.', '').replace(',', '.') # 1.234,56 -> 1234.56
+                else:
+                    txt = txt.replace(',', '') # 1,234.56 -> 1234.56
             elif ',' in txt:
                 txt = txt.replace(',', '.') # 12,34 -> 12.34
             

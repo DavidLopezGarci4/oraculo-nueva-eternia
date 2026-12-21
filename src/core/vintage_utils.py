@@ -55,20 +55,34 @@ MOTU_CORE_KEYWORDS = [
     r"strong\s*arm\b", r"lizard\s*man\b", r"plundor\b", r"ikelator\b",
     r"attack\s*trak\b", r"battle\s*ram\b", r"wind\s*raider\b", r"zoar\b", r"screeech\b", r"point\s+dread\b", r"talon\s+fighter\b",
     r"fright\s+zone\b", r"land\s*shark\b", r"battle\s*bones\b", r"laser\s*bolt\b", r"rotar\b", r"twistoid\b",
-    r"turbodactyl\b", r"bionatops\b", r"tyrantisaurus\b", r"lote\s+motu\b", r"figura\s+motu\b"
+    r"turbodactyl\b", r"bionatops\b", r"tyrantisaurus\b", r"lote\s+motu\b", r"figura\s+motu\b",
+    r"orko\b", r"battle\s*cat\b", r"cringer\b", r"prince\s+adam\b", r"pr[ií]ncipe\s+adam\b",
+    r"cartoon\s+collection\b", r"sketchbook\b", r"night\s*stalker\b", r"lady\s+slither\b",
+    r"vypor\b", r"lord\s+gr'?asp\b", r"terroar\b", r"necro[\s-]*conda\b", r"reptilax\b",
+    r"duplico\b", r"kol[\s-]*darr\b", r"despara\b", r"geldor\b", r"demo[\s-]*man\b",
+    r"pig[\s-]*head\b", r"digitino\b", r"fang[\s-]*or\b", r"kamo\s*khan\b", r"sharella\b",
+    r"snake\s+lair\b", r"hurricane\s+hordak\b",
 ]
 
-def validate_motu_relevance(text: str) -> tuple[bool, str]:
+_URL_FALLBACK_EXCLUDED_MERCH_RE = re.compile(
+    r"\b(?:mochila|portatodo|neceser|trolley|plumier|peluche|tote\s*bag|camiseta|t[\s-]*shirt|taza|mug|llavero|keychain|estuche)\b",
+    re.IGNORECASE,
+)
+
+
+def validate_motu_relevance(text: str, url: str = "") -> tuple[bool, str]:
     """
-    Validates if a given text title is relevant to the Masters of the Universe universe.
+    Validates if a given text title (and optional URL slug fallback for truncated titles)
+    is relevant to the Masters of the Universe universe.
     Returns (True, '') if valid.
     Returns (False, 'Reason') if it should be auto-discarded (e.g. Pop, Funko, Big Jim, Masterverse).
     """
     if not text:
         return False, "Texto vacío"
-        
+
     text_lower = text.lower()
-    
+    url_text = re.sub(r"[-_/]+", " ", url.lower()) if url else ""
+
     # 1. Exclusion List (Hard Blacklist)
     blacklist = {
         "funko": r"funko",
@@ -85,15 +99,29 @@ def validate_motu_relevance(text: str) -> tuple[bool, str]:
         "marvel legends": r"marvel\s*legends?",
         "dc multiverse": r"dc\s*multiverse|dc\s*universe|mcfarlane"
     }
-    
+
+    combined_for_blacklist = f"{text_lower} {url_text}" if url_text else text_lower
     for brand, pattern in blacklist.items():
-        if re.search(pattern, text_lower):
+        if re.search(pattern, combined_for_blacklist):
             return False, f"Marca excluida detectada: {brand.capitalize()}"
-            
+
     # 2. Inclusion List (MOTU Keywords)
     for pattern in MOTU_CORE_KEYWORDS:
         if re.search(pattern, text_lower):
             return True, ""
-            
+
+    # 3. URL Slug Fallback for truncated retail titles (e.g. PrestaShop '...')
+    if url_text and not _URL_FALLBACK_EXCLUDED_MERCH_RE.search(f"{text_lower} {url_text}"):
+        is_truncated = text_lower.rstrip().endswith(("...", "…"))
+        has_motu_slug = (
+            "/masters-of-the-universe/" in url.lower()
+            or "turtles-of-grayskull" in url.lower()
+            or "masters-del-universo" in url.lower()
+        )
+        if is_truncated or has_motu_slug:
+            for pattern in MOTU_CORE_KEYWORDS:
+                if re.search(pattern, url_text):
+                    return True, ""
+
     return False, "No contiene ninguna palabra clave de Masters of the Universe"
 

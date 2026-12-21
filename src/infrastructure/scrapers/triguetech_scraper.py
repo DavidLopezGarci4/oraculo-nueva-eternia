@@ -4,6 +4,7 @@ import re
 from typing import List, Optional
 from bs4 import BeautifulSoup
 
+from src.core.vintage_utils import check_is_vintage
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -25,14 +26,32 @@ class TriguetechScraper(BaseScraper):
         self._log(f"🕵️‍♂️ Iniciando búsqueda en Triguetech para: {query}")
 
         if query and query.lower() != "auto":
-            # Si el usuario o el sistema busca algo específico
+            if check_is_vintage(query):
+                self._log(f"🚫 Triguetech: Búsqueda vintage bloqueada por política AGENTS.md ({query}).", level="warning")
+                return []
             encoded = query.replace(" ", "+")
-            start_url = self.search_url.format(encoded)
+            start_urls = [self.search_url.format(encoded)]
         else:
-            # Si es 'auto', escaneamos directamente la categoría completa de MOTU Origins
-            start_url = self.catalog_url
+            # En 'auto': categoría Origins + búsqueda amplia para capturar sublíneas fuera de carpeta
+            start_urls = [
+                self.catalog_url,
+                self.search_url.format("masters+del+universo"),
+            ]
 
-        offers = await self._scrape_all_pages_curl(start_url)
+        offers: List[ScrapedOffer] = []
+        seen_urls = set()
+        for s_url in start_urls:
+            batch = await self._scrape_all_pages_curl(s_url)
+            for o in batch:
+                low_name = o.product_name.lower()
+                if (
+                    o.url not in seen_urls
+                    and not check_is_vintage(o.product_name)
+                    and "masterverse" not in low_name
+                    and "funko" not in low_name
+                ):
+                    seen_urls.add(o.url)
+                    offers.append(o)
 
         self.items_scraped = len(offers)
         self._log(f"📊 [{self.shop_name}] Total extraído: {len(offers)} ofertas.")
@@ -125,9 +144,15 @@ class TriguetechScraper(BaseScraper):
 
                 # Image
                 img_url: Optional[str] = None
-                img_tag = product.select_one("a.ct-media-container img")
+                img_tag = product.select_one("a.ct-media-container img") or product.select_one("img")
                 if img_tag:
-                    img_url = img_tag.get("src") or img_tag.get("data-src")
+                    img_url = (
+                        img_tag.get("data-lazy-src")
+                        or img_tag.get("data-src")
+                        or img_tag.get("src")
+                    )
+                    if img_url and img_url.startswith("data:"):
+                        img_url = img_tag.get("data-lazy-src") or img_tag.get("data-src")
                     
                 if img_url and img_url.startswith("/"):
                     img_url = f"{self.base_url}{img_url}"

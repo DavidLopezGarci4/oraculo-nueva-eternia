@@ -2,9 +2,12 @@ from typing import List, Optional
 import asyncio
 import logging
 import random
+import re
+import urllib.parse
 from playwright.async_api import BrowserContext, Page
 from bs4 import BeautifulSoup
 
+from src.core.vintage_utils import check_is_vintage
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -40,9 +43,7 @@ class ToymiEUScraper(BaseScraper):
             page = await context.new_page()
             
             try:
-                # Phase 11: Ensure we get Spanish prices (ES) via OSS selector
-                await self._set_country_spain(page)
-                
+                country_set = False
                 # Toymi tiene 5 paginas segun la estructura observada
                 for page_num in range(1, 6):
                     if page_num == 1:
@@ -55,6 +56,11 @@ class ToymiEUScraper(BaseScraper):
                     if not await self._safe_navigate(page, current_url):
                         logger.warning(f"[{self.spider_name}] Navigation failed for page {page_num}")
                         break
+
+                    # Phase 11: Ensure we get Spanish prices (ES) via OSS selector AFTER loading page 1
+                    if not country_set:
+                        await self._set_country_spain(page)
+                        country_set = True
                     
                     await self._random_sleep(2.0, 4.0)
                     
@@ -73,13 +79,18 @@ class ToymiEUScraper(BaseScraper):
                     items_on_page = 0
                     for link_tag in all_links:
                         href = link_tag.get('href', '')
+                        href_lower = href.lower()
                         
-                        # Filtrar solo productos MOTU/Origins
-                        if not any(kw in href.lower() for kw in ['masters-of-the-universe', 'motu']):
+                        # Filtrar solo productos MOTU/Origins/Turtles of Grayskull
+                        if not any(kw in href_lower for kw in ['masters-of-the-universe', 'motu', 'turtles-of-grayskull']):
                             continue
                         
                         # Evitar links de navegacion/filtros
                         if any(skip in href for skip in ['Sortierung=', '?af=', '_s']):
+                            continue
+
+                        parsed_path = urllib.parse.urlparse(href).path.strip('/').lower()
+                        if not parsed_path or parsed_path in ('masters-of-the-universe', 'motu', 'turtles-of-grayskull'):
                             continue
                         
                         # Construir URL completa
@@ -155,6 +166,9 @@ class ToymiEUScraper(BaseScraper):
             
             if not name or len(name) < 10:
                 return None
+
+            if check_is_vintage(name) or check_is_vintage(full_url):
+                return None
             
             # Buscar precio en el contenedor padre
             parent = link_tag.parent
@@ -181,15 +195,30 @@ class ToymiEUScraper(BaseScraper):
                 
                 parent = parent.parent
             
-            # Si no hay precio, usar 0 (se filtrara en base si no queremos)
-            # Pero para Toymi, al menos registramos el producto
             if price_val == 0.0:
                 # Intentar buscar cualquier numero que parezca precio
                 text_around = str(link_tag.parent) if link_tag.parent else ""
-                import re
                 price_match = re.search(r'(\d+[.,]\d{2})\s*[€$]', text_around)
                 if price_match:
                     price_val = self._normalize_price(price_match.group(1))
+
+            # Evitar precios ficticios por defecto (ej. 19.99)
+            if price_val <= 0.0:
+                return None
+
+            # Extracción de imagen en el contenedor del producto
+            img_url: Optional[str] = None
+            img_container = link_tag.parent
+            for _ in range(4):
+                if img_container is None:
+                    break
+                img_tag = img_container.select_one('img')
+                if img_tag:
+                    cand = img_tag.get('data-src') or img_tag.get('data-original') or img_tag.get('src')
+                    if cand and not cand.startswith('data:'):
+                        img_url = cand if cand.startswith('http') else f"https://www.toymi.eu/{cand.lstrip('/')}"
+                        break
+                img_container = img_container.parent
             
             # Disponibilidad: Buscar indicadores de stock real
             is_avl = True
@@ -218,10 +247,11 @@ class ToymiEUScraper(BaseScraper):
 
             return ScrapedOffer(
                 product_name=name,
-                price=price_val if price_val > 0 else 19.99,
+                price=price_val,
                 currency="EUR",
                 url=full_url,
                 shop_name=self.spider_name,
+                image_url=img_url,
                 is_available=is_avl
             )
         except Exception as e:

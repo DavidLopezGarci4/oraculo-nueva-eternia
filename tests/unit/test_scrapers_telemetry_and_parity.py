@@ -234,6 +234,8 @@ async def test_previously_silent_playwright_scrapers_log_page_and_total_to_ui(
     monkeypatch.setattr(pw_mod, "async_playwright", _make_fake_playwright(html_pages))
     monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
     monkeypatch.setattr(scraper, "_random_sleep", AsyncMock(return_value=None))
+    if class_name in {"FrikiversoScraper", "PixelatoyScraper", "DeToyboysNLScraper", "Time4ActionToysDEScraper"}:
+        monkeypatch.setattr(scraper, "_curl_get", AsyncMock(return_value=None))
 
     offers = await scraper.search("auto")
     assert len(offers) >= 1
@@ -268,6 +270,7 @@ async def test_http_and_hybrid_scrapers_log_page_and_total_with_shop_prefix(monk
     fan._curl_get = AsyncMock(
         side_effect=[
             '<article class="product-miniature"><h2 class="product-title"><a href="https://fantasiapersonajes.es/he-man-origins">He-Man Origins</a></h2><span class="price">18,95 €</span></article>',
+            None,
             None,
         ]
     )

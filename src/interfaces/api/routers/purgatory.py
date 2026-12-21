@@ -135,7 +135,7 @@ def _build_product_index(products: list) -> tuple[dict, dict]:
     """
     Builds two lookup structures from the product list (called once per request):
       token_index : token → [ProductModel, ...]  — for name-based pre-filtering
-      ean_index   : ean   → [ProductModel, ...]  — for exact EAN matches
+      ean_index   : normalized EAN/UPC → [ProductModel, ...]  — for exact EAN-13 ↔ UPC-12 matches
 
     Reduces the matching loop from O(pending × all_products) to
     O(pending × avg_candidates), typically a 10-50x speedup.
@@ -148,14 +148,37 @@ def _build_product_index(products: list) -> tuple[dict, dict]:
     for p in products:
         for token in tokenize(p.name or "") - _INDEX_STOP_WORDS:
             token_index.setdefault(token, []).append(p)
-        ean_key = _ean_key(p.ean)
-        if ean_key:
-            ean_index.setdefault(ean_key, []).append(p)
+        for code in (getattr(p, "ean", None), getattr(p, "upc", None)):
+            ean_key = _ean_key(code)
+            if ean_key:
+                bucket = ean_index.setdefault(ean_key, [])
+                if p not in bucket:
+                    bucket.append(p)
     return token_index, ean_index
 
 
+def _build_asin_index(products: list) -> dict:
+    """Índice exacto Amazon ASIN (mayúsculas) → [ProductModel, ...]."""
+    asin_index: dict = {}
+    for p in products:
+        raw_asin = (getattr(p, "asin", None) or "").strip().upper()
+        if len(raw_asin) == 10:
+            asin_index.setdefault(raw_asin, []).append(p)
+    return asin_index
+
+
+_AMAZON_ASIN_RE = re.compile(r"/dp/([A-Z0-9]{10})(?:[/?#]|$)", re.IGNORECASE)
+
+
+def _extract_amazon_asin(url: Optional[str]) -> str:
+    if not url or "amazon." not in url.lower():
+        return ""
+    m = _AMAZON_ASIN_RE.search(url)
+    return m.group(1).upper() if m else ""
+
+
 def _ean_key(ean) -> str:
-    """Clave de EAN normalizada (solo dígitos, sin ceros a la izquierda)."""
+    """Clave de EAN/UPC normalizada (solo dígitos, sin ceros a la izquierda)."""
     return re.sub(r"\D", "", str(ean or "")).lstrip("0")
 
 
@@ -195,10 +218,12 @@ def build_suggestion_context(products: list, learned_links: list | None = None) 
     from src.core.purgatory_companions import build_companion_lookup
 
     token_index, ean_index = _build_product_index(products)
+    asin_index = _build_asin_index(products)
     return {
         "products": products,
         "token_index": token_index,
         "ean_index": ean_index,
+        "asin_index": asin_index,
         "companion_lookup": build_companion_lookup(products),
         "products_by_id": {p.id: p for p in products},
         "learned_links": learned_links or [],
@@ -208,8 +233,8 @@ def build_suggestion_context(products: list, learned_links: list | None = None) 
 def compute_suggestions(item, ctx: dict, use_memory: bool = True) -> list:
     """
     Calcula las predicciones de un anuncio del Purgatorio (ordenadas, deterministas).
-    Devuelve hasta 5 modernas (+ acompañantes Vintage Sculpt) seguidas de hasta 5 vintage,
-    para que las vintage nunca quiten hueco a las modernas.
+    Mantiene Purgatory-First: los matches exactos EAN-13↔UPC y Amazon ASIN se devuelven
+    como sugerencia 100.0% en primera posición para confirmación manual en 1 clic.
     """
     from src.core.brain_engine import engine
     from src.core.text_normalization import tokenize
@@ -224,14 +249,29 @@ def compute_suggestions(item, ctx: dict, use_memory: bool = True) -> list:
     for token in search_tokens:
         for p in ctx["token_index"].get(token, []):
             candidates[p.id] = p
-    if item.ean:
-        for p in ctx["ean_index"].get(_ean_key(item.ean), []):
+
+    exact_hits: dict[int, tuple[object, str]] = {}
+    item_ean_key = _ean_key(getattr(item, "ean", None))
+    if item_ean_key and len(item_ean_key) >= 8:
+        for p in ctx["ean_index"].get(item_ean_key, []):
             candidates[p.id] = p
+            exact_hits[p.id] = (p, "EAN Match")
+
+    item_asin = _extract_amazon_asin(getattr(item, "url", None))
+    if item_asin:
+        for p in ctx.get("asin_index", {}).get(item_asin, []):
+            candidates[p.id] = p
+            if p.id not in exact_hits:
+                exact_hits[p.id] = (p, "Exact Amazon ASIN Match")
 
     suggestions = []
     for p in candidates.values():
+        if p.id in exact_hits:
+            suggestions.append(_serialize_suggestion(p, 1.0, exact_hits[p.id][1]))
+            continue
+        catalog_code = getattr(p, "ean", None) or getattr(p, "upc", None)
         _, score, reason = engine.calculate_match(
-            p.name, item.scraped_name, p.ean, item.ean, db_context=p.sub_category
+            p.name, item.scraped_name, catalog_code, getattr(item, "ean", None), db_context=p.sub_category
         )
         if score > MIN_SUGGESTION_SCORE:
             suggestions.append(_serialize_suggestion(p, score, reason))

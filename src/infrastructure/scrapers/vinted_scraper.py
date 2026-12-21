@@ -7,6 +7,7 @@ from typing import List, Optional
 from datetime import datetime, timezone
 from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
+from src.core.vintage_utils import check_is_vintage
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -51,15 +52,22 @@ class VintedScraper(BaseScraper):
 
     async def search(self, query: str) -> List[ScrapedOffer]:
         offers = []
-        
+        seen_ids = set()
+        seen_urls = set()
+
+        if query != "auto" and check_is_vintage(query):
+            self._log(f"🚫 Vinted: Búsqueda vintage bloqueada por política AGENTS.md ({query}).", level="warning")
+            return []
+
         # 1. Configuración inteligente de palabras clave y límites de página
         if query == "auto":
             queries_config = [
-                # Cuarteto Oficial de Búsquedas MOTU Origins
+                # Búsquedas enfocadas a MOTU Origins (sin 'mattel origins' para evitar Barbie/Hot Wheels)
                 ("motu origins", 2),
                 ("masters of the universe origins", 2),
+                ("masters del universo origins", 2),
                 ("he-man origins", 2),
-                ("mattel origins", 2),
+                ("turtles of grayskull", 1),
             ]
         else:
             queries_config = [(query, self.max_pages)]
@@ -117,7 +125,13 @@ class VintedScraper(BaseScraper):
                                 
                                 item_id_match = re.search(r"product-item-id-(\d+)", test_id)
                                 item_id = item_id_match.group(1) if item_id_match else None
-                                
+
+                                clean_href = href.split("?")[0]
+                                url = f"https://www.vinted.es{clean_href}" if clean_href.startswith("/") else clean_href
+
+                                if (item_id and item_id in seen_ids) or url in seen_urls:
+                                    continue
+
                                 # Extracción limpia de título
                                 if ", Marca:" in title_attr:
                                     title = title_attr.split(", Marca:")[0].strip()
@@ -129,7 +143,10 @@ class VintedScraper(BaseScraper):
                                         title = slug_match.group(1).replace("-", " ").title()
                                     else:
                                         title = title_attr.strip() or "Figura MOTU"
-                                        
+
+                                if check_is_vintage(title) or check_is_vintage(url):
+                                    continue
+
                                 # Extracción de precio
                                 price = None
                                 if item_id:
@@ -152,9 +169,10 @@ class VintedScraper(BaseScraper):
                                             
                                 if not price or price <= 0:
                                     continue
-                                    
-                                clean_href = href.split("?")[0]
-                                url = f"https://www.vinted.es{clean_href}" if clean_href.startswith("/") else clean_href
+
+                                if item_id:
+                                    seen_ids.add(item_id)
+                                seen_urls.add(url)
                                 
                                 # Extracción de imagen
                                 image_url = None

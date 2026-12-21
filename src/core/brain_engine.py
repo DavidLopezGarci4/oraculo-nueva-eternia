@@ -51,11 +51,11 @@ class PythonBrainEngine:
         soft_qualifiers: si es False, los tokens entre paréntesis se tratan como núcleo
             (comportamiento estricto clásico, usado por SmartMatcher para autoselección).
         """
-        # R01: Prioridad absoluta EAN-13
+        # R01: Prioridad absoluta EAN-13 / UPC-12 (ignora ceros a la izquierda)
         if ean1 and ean2:
-            clean_ean1 = re.sub(r'[^0-9]', '', str(ean1))
-            clean_ean2 = re.sub(r'[^0-9]', '', str(ean2))
-            if clean_ean1 == clean_ean2 and len(clean_ean1) >= 8:
+            clean_ean1 = re.sub(r'[^0-9]', '', str(ean1)).lstrip('0')
+            clean_ean2 = re.sub(r'[^0-9]', '', str(ean2)).lstrip('0')
+            if clean_ean1 and clean_ean1 == clean_ean2 and len(clean_ean1) >= 8:
                 return True, 1.0, "EAN Match"
 
         if soft_qualifiers:
