@@ -5,7 +5,7 @@ import random
 from playwright.async_api import BrowserContext, Page
 from bs4 import BeautifulSoup
 
-from src.core.vintage_utils import check_is_vintage
+from src.core.vintage_utils import check_is_vintage, is_excluded_motu_merchandise
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -24,9 +24,12 @@ class Time4ActionToysDEScraper(BaseScraper):
 
     async def search(self, query: str = "auto") -> List[ScrapedOffer]:
         seen_urls = set()
-        products = await self._search_curl(seen_urls)
-        if not products:
-            products = await self._search_playwright(seen_urls)
+        try:
+            products = await self._search_curl(seen_urls)
+            if not products:
+                products = await self._search_playwright(seen_urls)
+        finally:
+            await self._close_http_session()
 
         self._log(f"📊 [{self.shop_name}] Total extraído: {len(products)} ofertas.")
         return products
@@ -162,7 +165,7 @@ class Time4ActionToysDEScraper(BaseScraper):
                 return None
 
             low_name = name.lower()
-            if check_is_vintage(name) or "masterverse" in low_name or "funko" in low_name:
+            if check_is_vintage(name) or "masterverse" in low_name or "funko" in low_name or is_excluded_motu_merchandise(name, link):
                 return None
             
             price_tag = item.select_one('.product-price, .product--price, .price')

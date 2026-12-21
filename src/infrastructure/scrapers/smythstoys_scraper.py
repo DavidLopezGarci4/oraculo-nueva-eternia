@@ -14,6 +14,7 @@ import urllib.request
 from curl_cffi.requests import AsyncSession
 from bs4 import BeautifulSoup
 
+from src.core.vintage_utils import is_excluded_motu_merchandise
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 from src.infrastructure.scrapers.pipeline import check_is_vintage
 
@@ -506,8 +507,8 @@ class SmythsToysScraper(BaseScraper):
             if not raw_name or not raw_url:
                 continue
 
-            # Regla de negocio (.agents/AGENTS.md): filtrar artículos vintage de los 80
-            if check_is_vintage(raw_name):
+            # Regla de negocio (.agents/AGENTS.md): filtrar artículos vintage de los 80 y merch no-figura
+            if check_is_vintage(raw_name) or is_excluded_motu_merchandise(raw_name, raw_url):
                 continue
 
             full_url = (
@@ -674,7 +675,7 @@ class SmythsToysScraper(BaseScraper):
             if not name or len(name) < 5:
                 continue
 
-            if check_is_vintage(name):
+            if check_is_vintage(name) or is_excluded_motu_merchandise(name, full_url):
                 continue
 
             name = self._clean_product_title(name)

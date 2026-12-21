@@ -4,8 +4,9 @@ import re
 from typing import List, Optional
 from bs4 import BeautifulSoup
 
-from src.core.vintage_utils import check_is_vintage
+from src.core.vintage_utils import check_is_vintage, is_excluded_motu_merchandise
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
+from src.infrastructure.scrapers.prestashop_json_utils import crawl_prestashop_json_urls
 
 logger = logging.getLogger(__name__)
 
@@ -13,7 +14,7 @@ logger = logging.getLogger(__name__)
 class FrikimazScraper(BaseScraper):
     """
     Scraper for Frikimaz.es (PrestaShop).
-    curl-cffi fast path with resultsPerPage=96; Playwright fallback.
+    Native PrestaShop AJAX JSON primary path (with EAN-13 extraction); curl-cffi HTML & Playwright fallbacks.
     """
 
     def __init__(self):
@@ -22,6 +23,7 @@ class FrikimazScraper(BaseScraper):
 
     async def search(self, query: str) -> List[ScrapedOffer]:
         self._log(f"🕵️‍♂️ Iniciando búsqueda en Frikimaz para: {query}")
+        self.blocked = False
 
         if query and query != "auto" and check_is_vintage(query):
             self._log(f"🚫 Frikimaz: Búsqueda vintage bloqueada por política AGENTS.md ({query}).", level="warning")
@@ -29,19 +31,34 @@ class FrikimazScraper(BaseScraper):
 
         search_term = query if query and query != "auto" else "masters of the universe"
         encoded = search_term.replace(" ", "+")
+        seen_urls = set()
 
-        offers = await self._scrape_all_pages_curl(encoded)
+        try:
+            # 1. Native PrestaShop AJAX JSON (sin resultsPerPage=96 para evitar HTTP 403 WAF)
+            offers = await crawl_prestashop_json_urls(
+                self,
+                [f"{self.search_base}{encoded}&page=1"],
+                seen_urls,
+                max_pages=min(self.max_pages, 15),
+            )
 
-        if not offers:
-            self._log("🎭 Fallback: Iniciando Playwright...")
-            offers = await self._scrape_all_pages_playwright(encoded)
+            # 2. Fallback HTML vía curl-cffi (conservado intacto)
+            if not offers and not self.blocked:
+                offers = await self._scrape_all_pages_curl(encoded)
+
+            # 3. Fallback Playwright (conservado intacto)
+            if not offers and not self.blocked:
+                self._log("🎭 Fallback: Iniciando Playwright...")
+                offers = await self._scrape_all_pages_playwright(encoded)
+        finally:
+            await self._close_http_session()
 
         # Deduplicar por URL
-        seen_urls = set()
+        final_seen = set()
         unique_offers: List[ScrapedOffer] = []
         for o in offers:
-            if o.url not in seen_urls:
-                seen_urls.add(o.url)
+            if o.url not in final_seen:
+                final_seen.add(o.url)
                 unique_offers.append(o)
 
         self.items_scraped = len(unique_offers)
@@ -56,7 +73,7 @@ class FrikimazScraper(BaseScraper):
         seen_urls = set()
 
         for page_num in range(1, self.max_pages + 1):
-            url = f"{self.search_base}{encoded_query}&resultsPerPage=96&page={page_num}"
+            url = f"{self.search_base}{encoded_query}&page={page_num}"
             html = await self._curl_get(url)
 
             if not html:
@@ -99,7 +116,7 @@ class FrikimazScraper(BaseScraper):
 
             try:
                 for page_num in range(1, self.max_pages + 1):
-                    url = f"{self.search_base}{encoded_query}&resultsPerPage=96&page={page_num}"
+                    url = f"{self.search_base}{encoded_query}&page={page_num}"
                     if not await self._safe_navigate(page, url):
                         break
 
@@ -190,9 +207,15 @@ class FrikimazScraper(BaseScraper):
                 if not name:
                     continue
 
-                # Filtro en origen: vintage / Masterverse / Funko
+                # Filtro en origen: vintage / Masterverse / Funko / merchandising no-figura
                 low_check = f"{name} {link}".lower()
-                if check_is_vintage(name) or check_is_vintage(link) or "masterverse" in low_check or "funko" in low_check:
+                if (
+                    check_is_vintage(name)
+                    or check_is_vintage(link)
+                    or "masterverse" in low_check
+                    or "funko" in low_check
+                    or is_excluded_motu_merchandise(name, link)
+                ):
                     continue
 
                 # Price

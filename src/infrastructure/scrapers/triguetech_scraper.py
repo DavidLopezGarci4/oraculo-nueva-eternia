@@ -1,10 +1,11 @@
 import asyncio
+import html as html_lib
 import logging
 import re
 from typing import List, Optional
 from bs4 import BeautifulSoup
 
-from src.core.vintage_utils import check_is_vintage
+from src.core.vintage_utils import check_is_vintage, is_excluded_motu_merchandise, validate_motu_relevance
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -40,21 +41,115 @@ class TriguetechScraper(BaseScraper):
 
         offers: List[ScrapedOffer] = []
         seen_urls = set()
-        for s_url in start_urls:
-            batch = await self._scrape_all_pages_curl(s_url)
-            for o in batch:
-                low_name = o.product_name.lower()
-                if (
-                    o.url not in seen_urls
-                    and not check_is_vintage(o.product_name)
-                    and "masterverse" not in low_name
-                    and "funko" not in low_name
-                ):
-                    seen_urls.add(o.url)
-                    offers.append(o)
+        try:
+            # Estrategia 1 (Aditiva): WooCommerce Store REST API pública (EAN/GTIN + stock booleano exacto)
+            api_offers = await self._fetch_wc_store_api(query, seen_urls)
+            offers.extend(api_offers)
+
+            # Estrategia 2: Escaneo HTML de catálogo + búsqueda (fusión sin duplicados)
+            for s_url in start_urls:
+                batch = await self._scrape_all_pages_curl(s_url)
+                for o in batch:
+                    low_name = o.product_name.lower()
+                    if (
+                        o.url not in seen_urls
+                        and not check_is_vintage(o.product_name)
+                        and not is_excluded_motu_merchandise(o.product_name, o.url)
+                        and "masterverse" not in low_name
+                        and "funko" not in low_name
+                    ):
+                        seen_urls.add(o.url)
+                        offers.append(o)
+        finally:
+            await self._close_http_session()
 
         self.items_scraped = len(offers)
         self._log(f"📊 [{self.shop_name}] Total extraído: {len(offers)} ofertas.")
+        return offers
+
+    # ------------------------------------------------------------------
+    # STRATEGY 1: WooCommerce Store REST API (/wp-json/wc/store/v1/products)
+    # ------------------------------------------------------------------
+    async def _fetch_wc_store_api(self, query: str, seen_urls: set) -> List[ScrapedOffer]:
+        if self._is_curl_get_mocked():
+            return []
+
+        terms = ["origins", "masters"] if not query or query.lower() == "auto" else [query]
+        api_url = f"{self.base_url}/wp-json/wc/store/v1/products"
+        offers: List[ScrapedOffer] = []
+
+        for term in terms:
+            if self.blocked:
+                break
+            payload = await self._curl_get_json(api_url, params={"search": term, "per_page": 100})
+            if not isinstance(payload, list):
+                continue
+
+            term_count = 0
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                name = html_lib.unescape(str(item.get("name") or "")).strip()
+                link = str(item.get("permalink") or "").strip()
+                if not name or not link or link in seen_urls:
+                    continue
+
+                low_name = name.lower()
+                if (
+                    check_is_vintage(name)
+                    or is_excluded_motu_merchandise(name, link)
+                    or "masterverse" in low_name
+                    or "funko" in low_name
+                ):
+                    continue
+
+                ok_motu, _ = validate_motu_relevance(name, url=link)
+                if not ok_motu:
+                    continue
+
+                prices = item.get("prices") if isinstance(item.get("prices"), dict) else {}
+                raw_price = prices.get("price")
+                try:
+                    minor_unit = int(prices.get("currency_minor_unit") or 2)
+                    price_val = round(int(raw_price) / (10 ** minor_unit), 2) if raw_price is not None else 0.0
+                except (TypeError, ValueError):
+                    price_val = 0.0
+                if price_val <= 0.0:
+                    continue
+
+                img_url: Optional[str] = None
+                images = item.get("images")
+                if isinstance(images, list) and images and isinstance(images[0], dict):
+                    cand = images[0].get("src")
+                    if isinstance(cand, str) and cand.strip():
+                        img_url = cand.strip()
+
+                ean_val: Optional[str] = None
+                for cand in (item.get("global_unique_id"), item.get("sku")):
+                    if cand:
+                        digits = re.sub(r"\D", "", str(cand))
+                        if 12 <= len(digits) <= 14:
+                            ean_val = digits
+                            break
+
+                is_avl = bool(item.get("is_in_stock", True))
+                seen_urls.add(link)
+                offers.append(
+                    ScrapedOffer(
+                        product_name=name,
+                        price=price_val,
+                        url=link,
+                        shop_name=self.shop_name,
+                        image_url=img_url,
+                        ean=ean_val,
+                        is_available=is_avl,
+                    )
+                )
+                term_count += 1
+
+            if term_count:
+                self._log(f"⚡ [{self.shop_name}] [WC Store API] '{term}': {term_count} ofertas extraídas.")
+
         return offers
 
     # ------------------------------------------------------------------

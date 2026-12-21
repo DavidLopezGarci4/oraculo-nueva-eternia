@@ -4,7 +4,7 @@ import re
 from typing import List, Optional
 from bs4 import BeautifulSoup
 
-from src.core.vintage_utils import check_is_vintage
+from src.core.vintage_utils import check_is_vintage, is_excluded_motu_merchandise
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -36,15 +36,18 @@ class LaMansionDelTerrorScraper(BaseScraper):
         all_offers: List[ScrapedOffer] = []
         seen_urls = set()
 
-        for search_term in terms:
-            encoded = search_term.replace(" ", "+")
-            all_offers.extend(await self._scrape_all_pages_curl(encoded, seen_urls))
-
-        if not all_offers and not self.blocked:
+        try:
             for search_term in terms:
                 encoded = search_term.replace(" ", "+")
-                self._log("🎭 Fallback: Iniciando Playwright...")
-                all_offers.extend(await self._scrape_all_pages_playwright(encoded, seen_urls))
+                all_offers.extend(await self._scrape_all_pages_curl(encoded, seen_urls))
+
+            if not all_offers and not self.blocked:
+                for search_term in terms:
+                    encoded = search_term.replace(" ", "+")
+                    self._log("🎭 Fallback: Iniciando Playwright...")
+                    all_offers.extend(await self._scrape_all_pages_playwright(encoded, seen_urls))
+        finally:
+            await self._close_http_session()
 
         self.items_scraped = len(all_offers)
         self._log(f"📊 [{self.shop_name}] Total extraído: {len(all_offers)} ofertas.")
@@ -186,10 +189,8 @@ class LaMansionDelTerrorScraper(BaseScraper):
                 if not title_tag:
                     continue
                 name = title_tag.get_text(strip=True)
-                if not name or check_is_vintage(name) or "masterverse" in name.lower():
-                    continue
                 link = title_tag.get("href") or ""
-                if not link:
+                if not name or not link or check_is_vintage(name) or "masterverse" in name.lower() or is_excluded_motu_merchandise(name, link):
                     continue
                 if not link.startswith("http"):
                     link = f"{self.base_url}{link}"

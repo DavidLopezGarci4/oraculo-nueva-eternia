@@ -9,7 +9,7 @@ from typing import List, Optional
 from datetime import datetime
 from bs4 import BeautifulSoup
 from playwright.async_api import Page, BrowserContext
-from src.core.vintage_utils import check_is_vintage
+from src.core.vintage_utils import check_is_vintage, is_excluded_motu_merchandise
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 # Force UTF-8 for console output to handle emojis safely
@@ -35,6 +35,45 @@ class AmazonScraper(BaseScraper):
         super().__init__(shop_name="Amazon.es", base_url="https://www.amazon.es")
         self.search_url = "https://www.amazon.es/s?k="
 
+    @staticmethod
+    def _load_priority_catalog_asins(max_asins: int = 8) -> List[str]:
+        """Carga ASINs modernos prioritarios (Wishlist o PriceAlert activos) sin coste externo."""
+        try:
+            from sqlalchemy import or_
+            from src.domain.models import CollectionItemModel, PriceAlertModel, ProductModel
+            from src.infrastructure.database_cloud import SessionCloud
+
+            with SessionCloud() as db:
+                wishlist_ids = db.query(CollectionItemModel.product_id).filter(
+                    CollectionItemModel.acquired.is_(False)
+                )
+                alert_ids = db.query(PriceAlertModel.product_id).filter(
+                    PriceAlertModel.is_active.is_(True)
+                )
+                rows = (
+                    db.query(ProductModel.asin)
+                    .filter(
+                        ProductModel.asin.isnot(None),
+                        or_(ProductModel.is_vintage.is_(False), ProductModel.is_vintage.is_(None)),
+                        or_(ProductModel.id.in_(wishlist_ids), ProductModel.id.in_(alert_ids)),
+                    )
+                    .order_by(ProductModel.id.asc())
+                    .all()
+                )
+
+            asins: List[str] = []
+            seen: set[str] = set()
+            for (raw_asin,) in rows:
+                cand = (raw_asin or "").strip().upper()
+                if re.match(r"^[A-Z0-9]{10}$", cand) and cand not in seen:
+                    seen.add(cand)
+                    asins.append(cand)
+                    if len(asins) >= max_asins:
+                        break
+            return asins
+        except Exception:
+            return []
+
     async def search(self, query: str) -> List[ScrapedOffer]:
         """
         Searches Amazon.es for MOTU Origins items.
@@ -42,6 +81,7 @@ class AmazonScraper(BaseScraper):
         1. Nivel 1 (Gratis): Infiltración rápida curl-cffi con TLS Chrome 124 y paginación (hasta 3 págs).
         2. Nivel 2 (Gratis): Escalamiento a Sirius A1 (Playwright Stealth con navegación directa de respaldo).
         3. Nivel 3 (Reserva): ScraperAPI Premium SIN render=true (5x más económico) en págs 1-2.
+        4. Extra Gratis (auto): Watch de hasta 8 ASINs de Wishlist/PriceAlert no vistos, solo vía curl-cffi (0 créditos).
         """
         if query != "auto" and check_is_vintage(query):
             self._log(f"🚫 Amazon.es: Búsqueda vintage bloqueada por política AGENTS.md ({query}).", level="warning")
@@ -55,45 +95,81 @@ class AmazonScraper(BaseScraper):
         any_query_blocked = False
         any_query_partial = False
 
-        for search_query in queries:
-            url = f"{self.search_url}{search_query.replace(' ', '+')}"
-            self._log(f"🕸️ Amazon.es: Iniciando incursión para '{search_query}'...")
+        try:
+            for search_query in queries:
+                url = f"{self.search_url}{search_query.replace(' ', '+')}"
+                self._log(f"🕸️ Amazon.es: Iniciando incursión para '{search_query}'...")
 
-            # Nivel 1: Fast Infiltration directa y gratuita (curl-cffi sin ScraperAPI)
-            self._log("⚡ Amazon.es [Nivel 1 Gratis]: Probando infiltración directa con curl-cffi...")
-            offers = await self._fast_infiltration(url, search_query, use_scraperapi=False, max_pages=3)
+                # Nivel 1: Fast Infiltration directa y gratuita (curl-cffi sin ScraperAPI)
+                self._log("⚡ Amazon.es [Nivel 1 Gratis]: Probando infiltración directa con curl-cffi...")
+                offers = await self._fast_infiltration(url, search_query, use_scraperapi=False, max_pages=3)
 
-            # Nivel 2: Playwright Headless Sigiloso (Gratis)
-            if not offers or self.blocked:
-                self._log("🛡️ Amazon.es [Nivel 2 Gratis]: Infiltración rápida bloqueada/vacía. Escalamiento a Playwright Antidetect...", level="warning")
-                self.blocked = False
-                offers = await self._sirius_a1_human_search(search_query)
+                # Nivel 2: Playwright Headless Sigiloso (Gratis)
+                if not offers or self.blocked:
+                    self._log("🛡️ Amazon.es [Nivel 2 Gratis]: Infiltración rápida bloqueada/vacía. Escalamiento a Playwright Antidetect...", level="warning")
+                    self.blocked = False
+                    offers = await self._sirius_a1_human_search(search_query)
 
-            # Nivel 3: ScraperAPI (Último recurso si hay clave configurada, SIN render=true para ahorrar créditos 5x)
-            if (not offers or self.blocked) and os.environ.get("SCRAPERAPI_KEY"):
-                self._log("📡 Amazon.es [Nivel 3 Reserva]: Activando ScraperAPI de rescate (sin render JS)...", level="warning")
-                self.blocked = False
-                offers = await self._fast_infiltration(url, search_query, use_scraperapi=True, max_pages=2)
-                if offers:
-                    any_query_partial = True
+                # Nivel 3: ScraperAPI (Último recurso si hay clave configurada, SIN render=true para ahorrar créditos 5x)
+                if (not offers or self.blocked) and os.environ.get("SCRAPERAPI_KEY"):
+                    self._log("📡 Amazon.es [Nivel 3 Reserva]: Activando ScraperAPI de rescate (sin render JS)...", level="warning")
+                    self.blocked = False
+                    offers = await self._fast_infiltration(url, search_query, use_scraperapi=True, max_pages=2)
+                    if offers:
+                        any_query_partial = True
 
-            if not offers and self.blocked:
-                any_query_blocked = True
-                self._log(f"⚠️ Amazon.es: Bloqueado temporalmente para '{search_query}'.", level="warning")
-                if query == "auto":
-                    any_query_partial = True
-                    break
+                if not offers and self.blocked:
+                    any_query_blocked = True
+                    self._log(f"⚠️ Amazon.es: Bloqueado temporalmente para '{search_query}'.", level="warning")
+                    if query == "auto":
+                        any_query_partial = True
+                        break
 
-            for o in offers:
-                if check_is_vintage(o.product_name):
-                    continue
-                dedup_key = o.asin or o.url
-                if dedup_key not in seen_keys:
-                    seen_keys.add(dedup_key)
-                    all_offers.append(o)
+                for o in offers:
+                    if check_is_vintage(o.product_name) or is_excluded_motu_merchandise(o.product_name, o.url):
+                        continue
+                    dedup_key = o.asin or o.url
+                    if dedup_key not in seen_keys:
+                        seen_keys.add(dedup_key)
+                        all_offers.append(o)
 
-            if len(queries) > 1:
-                await asyncio.sleep(random.uniform(0.8, 1.8))
+                if len(queries) > 1:
+                    await asyncio.sleep(random.uniform(0.8, 1.8))
+
+            # Paso aditivo 0-créditos: seguimiento puntual de ASINs en Wishlist / PriceAlert no vistos
+            if query == "auto" and not any_query_blocked and not self.blocked and not self._is_curl_get_mocked():
+                priority_asins = await asyncio.to_thread(self._load_priority_catalog_asins, 8)
+                unseen_asins = [a for a in priority_asins if a not in seen_keys]
+                if unseen_asins:
+                    self._log(
+                        f"🎯 Amazon.es [Wishlist ASIN Watch]: Verificando {len(unseen_asins)} ASINs prioritarios vía curl-cffi gratuito..."
+                    )
+                    watch_hits = 0
+                    for target_asin in unseen_asins:
+                        asin_url = f"{self.search_url}{target_asin}"
+                        asin_offers = await self._fast_infiltration(
+                            asin_url,
+                            target_asin,
+                            use_scraperapi=False,
+                            max_pages=1,
+                        )
+                        if self.blocked:
+                            any_query_partial = True
+                            break
+                        for o in asin_offers:
+                            if (o.asin or "").upper() != target_asin:
+                                continue
+                            if check_is_vintage(o.product_name) or is_excluded_motu_merchandise(o.product_name, o.url):
+                                continue
+                            if target_asin not in seen_keys:
+                                seen_keys.add(target_asin)
+                                all_offers.append(o)
+                                watch_hits += 1
+                        await asyncio.sleep(random.uniform(0.7, 1.4))
+                    if watch_hits:
+                        self._log(f"🎯 Amazon.es [Wishlist ASIN Watch]: {watch_hits} ASINs prioritarios recuperados.")
+        finally:
+            await self._close_http_session()
 
         if all_offers:
             self.blocked = False
@@ -166,7 +242,7 @@ class AmazonScraper(BaseScraper):
                         or res.select_one("h2")
                     )
                     title = title_el.get_text(strip=True) if title_el else "Unknown"
-                    if not title or title == "Unknown":
+                    if not title or title == "Unknown" or is_excluded_motu_merchandise(title):
                         continue
 
                     price_el = res.select_one(".a-price .a-offscreen") or res.select_one(".a-price-whole")
@@ -342,6 +418,8 @@ class AmazonScraper(BaseScraper):
                             )
                             title = await title_el.text_content() if title_el else "Unknown"
                             title = title.strip() if title else "Unknown"
+                            if not title or title == "Unknown" or is_excluded_motu_merchandise(title):
+                                continue
                             
                             # Price
                             price_el = await res.query_selector(".a-price .a-offscreen")

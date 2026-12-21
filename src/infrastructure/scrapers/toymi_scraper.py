@@ -7,7 +7,7 @@ import urllib.parse
 from playwright.async_api import BrowserContext, Page
 from bs4 import BeautifulSoup
 
-from src.core.vintage_utils import check_is_vintage
+from src.core.vintage_utils import check_is_vintage, is_excluded_motu_merchandise
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -167,7 +167,7 @@ class ToymiEUScraper(BaseScraper):
             if not name or len(name) < 10:
                 return None
 
-            if check_is_vintage(name) or check_is_vintage(full_url):
+            if check_is_vintage(name) or check_is_vintage(full_url) or is_excluded_motu_merchandise(name, full_url):
                 return None
             
             # Buscar precio en el contenedor padre

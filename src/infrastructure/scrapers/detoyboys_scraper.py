@@ -4,7 +4,7 @@ import logging
 from playwright.async_api import BrowserContext, Page
 from bs4 import BeautifulSoup
 
-from src.core.vintage_utils import check_is_vintage
+from src.core.vintage_utils import check_is_vintage, is_excluded_motu_merchandise
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -25,9 +25,12 @@ class DeToyboysNLScraper(BaseScraper):
         Executes the scraping logic for De Toyboys.
         """
         seen_urls = set()
-        products = await self._search_curl(seen_urls)
-        if not products:
-            products = await self._search_playwright(seen_urls)
+        try:
+            products = await self._search_curl(seen_urls)
+            if not products:
+                products = await self._search_playwright(seen_urls)
+        finally:
+            await self._close_http_session()
 
         self._log(f"📊 [{self.shop_name}] Total extraído: {len(products)} ofertas.")
         return products
@@ -155,7 +158,7 @@ class DeToyboysNLScraper(BaseScraper):
             
             title_tag = item.select_one('a.product-name, .product-title, .product-name, h2, h3, .title')
             name = title_tag.get_text(strip=True) if title_tag else "Unknown"
-            if check_is_vintage(name) or "masterverse" in name.lower():
+            if check_is_vintage(name) or "masterverse" in name.lower() or is_excluded_motu_merchandise(name, link):
                 return None
             
             price_tag = item.select_one('span.price.product-price, .price, .product-price, [data-price]')

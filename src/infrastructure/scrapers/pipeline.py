@@ -324,6 +324,13 @@ class ScrapingPipeline:
                     self.failed_spiders.add(scraper.shop_name)
                     logger.error(f"Scraper {scraper.shop_name} failed for '{product_name}': {e}")
                     self._log(f"❌ [{scraper.shop_name}] Fallo en extracción: {e}")
+                finally:
+                    close_fn = getattr(scraper, "_close_http_session", None)
+                    if callable(close_fn):
+                        try:
+                            await close_fn()
+                        except Exception:
+                            pass
                 return []
 
         results_per_scraper = await asyncio.gather(*[_run_single(s) for s in self.scrapers])

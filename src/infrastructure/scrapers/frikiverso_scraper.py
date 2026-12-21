@@ -5,9 +5,10 @@ import urllib.parse
 from playwright.async_api import BrowserContext, Page
 from bs4 import BeautifulSoup
 
-from src.core.vintage_utils import check_is_vintage
+from src.core.vintage_utils import check_is_vintage, is_excluded_motu_merchandise
 from src.infrastructure.scrapers.base import BaseScraper
 from src.infrastructure.scrapers.base import ScrapedOffer
+from src.infrastructure.scrapers.prestashop_json_utils import crawl_prestashop_json_urls
 
 # Configure Logger
 logger = logging.getLogger(__name__)
@@ -39,12 +40,19 @@ class FrikiversoScraper(BaseScraper):
         products: List[ScrapedOffer] = []
         seen_urls = set()
 
-        # 1. Fast path vía curl-cffi
-        products = await self._search_curl(target_urls, seen_urls)
+        try:
+            # 1. Native PrestaShop AJAX JSON (lightweight + EAN-13)
+            products = await crawl_prestashop_json_urls(self, target_urls, seen_urls, max_pages=10)
 
-        # 2. Fallback automático a Playwright si curl-cffi no obtuvo resultados
-        if not products:
-            products = await self._search_playwright(target_urls, seen_urls)
+            # 2. Fast HTML path vía curl-cffi
+            if not products and not self.blocked:
+                products = await self._search_curl(target_urls, seen_urls)
+
+            # 3. Fallback automático a Playwright si curl-cffi no obtuvo resultados
+            if not products and not self.blocked:
+                products = await self._search_playwright(target_urls, seen_urls)
+        finally:
+            await self._close_http_session()
 
         self._log(f"📊 [{self.shop_name}] Total extraído: {len(products)} ofertas.")
         return products
@@ -170,7 +178,7 @@ class FrikiversoScraper(BaseScraper):
             raw_name = a_tag.get_text(strip=True)
             title_attr = (a_tag.get('title') or '').strip()
             name = title_attr if (raw_name.endswith(('...', '…')) and title_attr) else (raw_name or title_attr)
-            if not name or check_is_vintage(name) or "masterverse" in name.lower():
+            if not name or check_is_vintage(name) or "masterverse" in name.lower() or is_excluded_motu_merchandise(name, link or ""):
                 return None
             
             if link and link.startswith('/'):

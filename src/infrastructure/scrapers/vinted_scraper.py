@@ -7,7 +7,7 @@ from typing import List, Optional
 from datetime import datetime, timezone
 from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
-from src.core.vintage_utils import check_is_vintage
+from src.core.vintage_utils import check_is_vintage, is_excluded_motu_merchandise, validate_motu_relevance
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -33,14 +33,9 @@ class VintedScraper(BaseScraper):
     async def _init_session(self):
         """Inicializa la sesión visitando la home para obtener cookies."""
         if self._session is None:
-            self._session = AsyncSession(impersonate="chrome120")
+            self._session = AsyncSession(impersonate="chrome124")
             
-        ua = random.choice(self.USER_AGENTS)
-        headers = {
-            "User-Agent": ua,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-            "Accept-Language": "es-ES,es;q=0.8,en-US;q=0.5,en;q=0.3"
-        }
+        headers = self._get_random_header()
         
         try:
             # Petición a la home para "calentar" cookies
@@ -54,6 +49,7 @@ class VintedScraper(BaseScraper):
         offers = []
         seen_ids = set()
         seen_urls = set()
+        filtered_noise = 0
 
         if query != "auto" and check_is_vintage(query):
             self._log(f"🚫 Vinted: Búsqueda vintage bloqueada por política AGENTS.md ({query}).", level="warning")
@@ -76,9 +72,9 @@ class VintedScraper(BaseScraper):
             await self._init_session()
             
             headers = {
-                "User-Agent": random.choice(self.USER_AGENTS),
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-                "Accept-Language": "es-ES,es;q=0.8,en-US;q=0.5,en;q=0.3"
+                **self._get_random_header(),
+                "Referer": f"{self.base_url}/",
+                "sec-fetch-site": "same-origin",
             }
             
             for search_query, pages_limit in queries_config:
@@ -145,6 +141,11 @@ class VintedScraper(BaseScraper):
                                         title = title_attr.strip() or "Figura MOTU"
 
                                 if check_is_vintage(title) or check_is_vintage(url):
+                                    continue
+
+                                ok_motu, _ = validate_motu_relevance(title, url=url)
+                                if not ok_motu or is_excluded_motu_merchandise(title, url):
+                                    filtered_noise += 1
                                     continue
 
                                 # Extracción de precio
@@ -220,5 +221,7 @@ class VintedScraper(BaseScraper):
                 await self._session.close()
                 self._session = None
 
+        if filtered_noise > 0:
+            self._log(f"🧹 [{self.shop_name}] Filtrados {filtered_noise} anuncios colaterales no-MOTU/merch en memoria.")
         self._log(f"📊 [{self.shop_name}] Total extraído: {len(offers)} ofertas.")
         return offers

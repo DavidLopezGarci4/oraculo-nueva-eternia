@@ -6,7 +6,7 @@ import re
 from playwright.async_api import BrowserContext, Page
 from bs4 import BeautifulSoup
 
-from src.core.vintage_utils import check_is_vintage
+from src.core.vintage_utils import check_is_vintage, is_excluded_motu_merchandise
 from src.infrastructure.scrapers.base import BaseScraper, ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -323,7 +323,7 @@ class BigBadToyStoreScraper(BaseScraper):
 
             # Validar que el nombre contenga MOTU (ya que el link es un VariationID genérico)
             name_lower = name.lower()
-            if check_is_vintage(name) or "masterverse" in name_lower:
+            if check_is_vintage(name) or "masterverse" in name_lower or is_excluded_motu_merchandise(name, link):
                 return None
             keywords = ['origin', 'master', 'motu', 'eternia', 'he-man', 'skeletor', 'mattel', 'turtles of grayskull']
             if not any(kw in name_lower for kw in keywords):

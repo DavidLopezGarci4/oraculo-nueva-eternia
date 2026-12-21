@@ -6,9 +6,10 @@ import re
 from playwright.async_api import BrowserContext, Page
 from bs4 import BeautifulSoup
 
-from src.core.vintage_utils import check_is_vintage
+from src.core.vintage_utils import check_is_vintage, is_excluded_motu_merchandise
 from src.infrastructure.scrapers.base import BaseScraper
 from src.infrastructure.scrapers.base import ScrapedOffer
+from src.infrastructure.scrapers.prestashop_json_utils import crawl_prestashop_json_urls
 
 # Configure Logger
 logger = logging.getLogger(__name__)
@@ -32,9 +33,14 @@ class PixelatoyScraper(BaseScraper):
             start_url = f"https://www.pixelatoy.com/es/busqueda?s={query.replace(' ', '+')}"
 
         seen_urls = set()
-        products = await self._search_curl(start_url, seen_urls)
-        if not products:
-            products = await self._search_playwright(start_url, seen_urls)
+        try:
+            products = await crawl_prestashop_json_urls(self, [start_url], seen_urls, max_pages=10)
+            if not products and not self.blocked:
+                products = await self._search_curl(start_url, seen_urls)
+            if not products and not self.blocked:
+                products = await self._search_playwright(start_url, seen_urls)
+        finally:
+            await self._close_http_session()
 
         self._log(f"📊 [{self.shop_name}] Total extraído: {len(products)} ofertas.")
         return products
@@ -197,7 +203,7 @@ class PixelatoyScraper(BaseScraper):
                 name = img_alt.get('alt', '').strip() if img_alt else ""
             
             if not name or not link: return None
-            if check_is_vintage(name) or "masterverse" in name.lower():
+            if check_is_vintage(name) or "masterverse" in name.lower() or is_excluded_motu_merchandise(name, link):
                 return None
             
             if link and link.startswith('/'):

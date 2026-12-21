@@ -64,10 +64,29 @@ MOTU_CORE_KEYWORDS = [
     r"snake\s+lair\b", r"hurricane\s+hordak\b",
 ]
 
-_URL_FALLBACK_EXCLUDED_MERCH_RE = re.compile(
-    r"\b(?:mochila|portatodo|neceser|trolley|plumier|peluche|tote\s*bag|camiseta|t[\s-]*shirt|taza|mug|llavero|keychain|estuche)\b",
+_EXCLUDED_MERCHANDISE_RE = re.compile(
+    r"\b(?:"
+    r"mochila|portatodo|neceser|trolley|plumier|estuche|backpack|rucksack|wallet|cartera|billetera|"
+    r"peluche|plush|camiseta|sudadera|hoodie|t[\s-]*shirt|tshirt|calcetines|socks|gorra|pijama|albornoz|tote\s*bag|"
+    r"taza|mug|botella|felpudo|doormat|llavero|keychain|schl[üu]sselanh[äa]nger|"
+    r"alfombrilla|mousepad|p[óo]ster|l[áa]mpara|puzzle|calendario|kalender|"
+    r"audiolibro|artbook|coloring\s+book|juego\s+radiof[oó]nico|h[öo]rspiel|cd\s+retrofabrik"
+    r")\b",
     re.IGNORECASE,
 )
+_URL_FALLBACK_EXCLUDED_MERCH_RE = _EXCLUDED_MERCHANDISE_RE
+
+
+def is_excluded_motu_merchandise(text: str, url: str = "") -> bool:
+    """
+    Devuelve True si el título o la URL corresponden a merchandising no coleccionable
+    (mochilas, peluches, CDs de audio, ropa, tazas, llaveros, puzzles, etc.).
+    Preserva explícitamente figuras con calificadores 'Mini Comic' / 'Mini-Comic'.
+    """
+    combined = f"{text or ''} {re.sub(r'[-_/]+', ' ', url or '')}".strip()
+    if not combined:
+        return False
+    return bool(_EXCLUDED_MERCHANDISE_RE.search(combined))
 
 
 def validate_motu_relevance(text: str, url: str = "") -> tuple[bool, str]:

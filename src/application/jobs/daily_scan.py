@@ -271,7 +271,15 @@ async def run_daily_scan(progress_callback=None):
                 
                 try:
                     query = "auto"
-                    offers = await scraper.search(query=query)
+                    try:
+                        offers = await scraper.search(query=query)
+                    finally:
+                        close_fn = getattr(scraper, "_close_http_session", None)
+                        if callable(close_fn):
+                            try:
+                                await close_fn()
+                            except Exception:
+                                pass
                     
                     if getattr(scraper, 'blocked', False):
                         logger.warning(f"🛡️ [{scraper.spider_name}] Scraper was marked as BLOCKED by target server.")

@@ -4,7 +4,7 @@ import logging
 from playwright.async_api import BrowserContext, Page
 from bs4 import BeautifulSoup
 
-from src.core.vintage_utils import check_is_vintage
+from src.core.vintage_utils import check_is_vintage, is_excluded_motu_merchandise
 from src.infrastructure.scrapers.base import BaseScraper
 from src.infrastructure.scrapers.base import ScrapedOffer
 
@@ -98,7 +98,7 @@ class ElectropolisScraper(BaseScraper):
             
             link = a_tag.get('href')
             name = a_tag.get_text(strip=True)
-            if not name or check_is_vintage(name) or "masterverse" in name.lower():
+            if not name or check_is_vintage(name) or "masterverse" in name.lower() or is_excluded_motu_merchandise(name, link or ""):
                 return None
             
             # 2. Price (Magento 2 Robust Pattern)

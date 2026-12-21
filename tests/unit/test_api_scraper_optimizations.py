@@ -21,7 +21,7 @@ import pytest
 from bs4 import BeautifulSoup
 
 from src.core.matching import SmartMatcher
-from src.core.vintage_utils import validate_motu_relevance
+from src.core.vintage_utils import is_excluded_motu_merchandise, validate_motu_relevance
 from src.domain.models import OfferModel, ProductModel
 from src.infrastructure.scrapers.adapter import Scraper3OXAdapter
 from src.infrastructure.scrapers.amazon_scraper import AmazonScraper
@@ -35,9 +35,11 @@ from src.infrastructure.scrapers.frikimaz_scraper import FrikimazScraper
 from src.infrastructure.scrapers.frikiverso_scraper import FrikiversoScraper
 from src.infrastructure.scrapers.pipeline import HTTP_ONLY_SCRAPER_CLASSES, ScrapingPipeline
 from src.infrastructure.scrapers.pixelatoy_scraper import PixelatoyScraper
+from src.infrastructure.scrapers.prestashop_json_utils import parse_prestashop_ajax_json
 from src.infrastructure.scrapers.smythstoys_scraper import SmythsToysScraper
 from src.infrastructure.scrapers.time4actiontoys_scraper import Time4ActionToysDEScraper
 from src.infrastructure.scrapers.toymi_scraper import ToymiEUScraper
+from src.infrastructure.scrapers.triguetech_scraper import TriguetechScraper
 from src.infrastructure.scrapers.vinted_scraper import VintedScraper
 from src.interfaces.api.routers.purgatory import build_suggestion_context, compute_suggestions
 
@@ -542,3 +544,238 @@ def test_smart_matcher_and_purgatory_exact_ean_upc_and_asin_match():
     assert sugs_asin and sugs_asin[0]["product_id"] == 2
     assert sugs_asin[0]["match_score"] == 100.0
     assert sugs_asin[0]["reason"] == "Exact Amazon ASIN Match"
+
+
+# ─── Fase 2: Merch Filter, Persistent Session, PrestaShop JSON, WC API, Vinted & Amazon Watch ─
+
+def test_is_excluded_motu_merchandise_filters_merch_but_preserves_mini_comic_figures():
+    for merch in (
+        "Mochila Infantil Masters of the Universe 42cm",
+        "Peluche He-Man Masters of the Universe 25cm",
+        "Camiseta Skeletor Talla L",
+        "Taza Cerámica Castle Grayskull",
+        "Llavero 3D He-Man",
+        "Puzzle 1000 piezas Masters of the Universe",
+        "Hörspiel CD Retrofabrik Masters of the Universe Folge 1",
+    ):
+        assert is_excluded_motu_merchandise(merch) is True, f"Should exclude merch: {merch!r}"
+
+    # Crucial regression guard: real MOTU Origins figures with "Mini Comic" MUST pass
+    for fig in (
+        "Masters of the Universe Origins Stratos (Mini Comic)",
+        "Masters of the Universe Origins Trap Jaw Mini-Comic Version",
+        "Masters of the Universe Origins He-Man 14 cm Mattel",
+        "Masters of the Universe Origins Castle Grayskull Playset",
+    ):
+        assert is_excluded_motu_merchandise(fig) is False, f"Must preserve real figure: {fig!r}"
+
+
+@pytest.mark.asyncio
+async def test_base_scraper_persistent_session_and_same_origin_referer_chaining():
+    scraper = FrikimazScraper()
+    recorded_headers: list[dict] = []
+    mock_session = AsyncMock()
+    mock_session.close = AsyncMock()
+
+    async def fake_get(url, headers=None, impersonate=None, timeout=30, params=None):
+        recorded_headers.append(dict(headers or {}))
+        return SimpleNamespace(status_code=200, text="<html>ok</html>", headers={})
+
+    mock_session.get = AsyncMock(side_effect=fake_get)
+
+    with patch("src.infrastructure.scrapers.base.AsyncSession", return_value=mock_session) as mock_cls:
+        r1 = await scraper._curl_get("https://frikimaz.es/busqueda?controller=search&s=motu&page=1")
+        r2 = await scraper._curl_get("https://frikimaz.es/busqueda?controller=search&s=motu&page=2")
+        r3 = await scraper._curl_get("https://other-shop.example/page/1")
+        await scraper._close_http_session()
+
+    assert r1 == "<html>ok</html>" and r2 == "<html>ok</html>" and r3 == "<html>ok</html>"
+    assert mock_cls.call_count == 1
+    assert "Referer" not in recorded_headers[0]
+    assert recorded_headers[1]["Referer"] == "https://frikimaz.es/busqueda?controller=search&s=motu&page=1"
+    assert recorded_headers[1]["sec-fetch-site"] == "same-origin"
+    assert "Referer" not in recorded_headers[2]
+    assert mock_session.close.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_prestashop_native_json_parser_extracts_ean_from_reference_and_stock_from_cart_url():
+    payload = {
+        "products": [
+            {
+                "name": "Masters of the Universe Origins Stratos (Mini Comic)",
+                "canonical_url": "https://frikimaz.es/motu/stratos-mini-comic",
+                "price_amount": 19.95,
+                "reference": "0194735104222",
+                "add_to_cart_url": "https://frikimaz.es/carrito?add=1&id_product=10",
+                "availability": "available",
+                "cover": {"bySize": {"home_default": {"url": "https://frikimaz.es/img/stratos.jpg"}}},
+            },
+            {
+                "name": "Masters of the Universe Origins Skeletor",
+                "canonical_url": "https://frikimaz.es/motu/skeletor",
+                "price_amount": 18.5,
+                "reference": "0194735104192",
+                "add_to_cart_url": None,
+                "availability": "unavailable",
+                "flags": [{"type": "out_of_stock"}],
+                "cover": {"large": {"url": "https://frikimaz.es/img/skeletor.jpg"}},
+            },
+            {
+                "name": "Mochila Masters of the Universe 40cm",
+                "canonical_url": "https://frikimaz.es/motu/mochila-motu",
+                "price_amount": 29.95,
+                "reference": "0194735999999",
+                "add_to_cart_url": "https://frikimaz.es/carrito?add=1&id_product=12",
+            },
+        ],
+        "pagination": {
+            "pages": {
+                "1": {"type": "page", "url": "https://frikimaz.es/busqueda?page=1"},
+                "next": {"type": "next", "clickable": True, "url": "https://frikimaz.es/busqueda?page=2"},
+            }
+        },
+    }
+
+    offers, next_url = parse_prestashop_ajax_json(payload, "Frikimaz", "https://frikimaz.es")
+    assert next_url == "https://frikimaz.es/busqueda?page=2"
+    assert len(offers) == 2
+    assert offers[0].ean == "0194735104222"
+    assert offers[0].is_available is True
+    assert offers[0].image_url == "https://frikimaz.es/img/stratos.jpg"
+    assert offers[1].ean == "0194735104192"
+    assert offers[1].is_available is False
+
+    # Verify Frikimaz runtime JSON crawl never injects resultsPerPage=96 (WAF 403 trigger)
+    fm = FrikimazScraper()
+    called_urls: list[str] = []
+
+    async def fake_json(url, params=None, extra_headers=None, impersonate="chrome124"):
+        called_urls.append(url)
+        return {**payload, "pagination": {}}
+
+    with patch.object(fm, "_curl_get_json", side_effect=fake_json):
+        live_offers = await fm.search("auto")
+
+    assert len(called_urls) == 1
+    assert "resultsPerPage" not in called_urls[0]
+    assert len(live_offers) == 2
+
+
+@pytest.mark.asyncio
+async def test_triguetech_wc_store_api_and_bixoto_expanded_queries():
+    tt = TriguetechScraper()
+    wc_items = [
+        {
+            "name": "Masters of the Universe Origins &amp; Battle Cat",
+            "permalink": "https://www.triguetech.es/producto/battle-cat-origins/",
+            "global_unique_id": "0194735104222",
+            "is_in_stock": True,
+            "prices": {"price": "3495", "currency_minor_unit": 2},
+            "images": [{"src": "https://www.triguetech.es/wp-content/uploads/bc.jpg"}],
+        },
+        {
+            "name": "Taza Masters of the Universe",
+            "permalink": "https://www.triguetech.es/producto/taza-motu/",
+            "is_in_stock": True,
+            "prices": {"price": "1295", "currency_minor_unit": 2},
+        },
+    ]
+
+    with patch.object(tt, "_curl_get_json", new_callable=AsyncMock, side_effect=[wc_items, []]):
+        offers = await tt._fetch_wc_store_api("auto", set())
+
+    assert len(offers) == 1
+    assert offers[0].product_name == "Masters of the Universe Origins & Battle Cat"
+    assert offers[0].price == 34.95
+    assert offers[0].ean == "0194735104222"
+    assert offers[0].is_available is True
+    assert offers[0].image_url == "https://www.triguetech.es/wp-content/uploads/bc.jpg"
+
+    bx = BixotoScraper()
+    queried_terms: list[str] = []
+    mock_session = AsyncMock()
+
+    async def fake_bx_get(url, params=None, headers=None, timeout=25):
+        queried_terms.append((params or {}).get("search", ""))
+        return SimpleNamespace(status_code=200, json=lambda: {"nodes": []})
+
+    mock_session.get = AsyncMock(side_effect=fake_bx_get)
+    mock_cm = MagicMock()
+    mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_cm.__aexit__ = AsyncMock(return_value=False)
+
+    with patch("src.infrastructure.scrapers.bixoto_scraper.AsyncSession", return_value=mock_cm), \
+         patch.object(bx, "_random_sleep", new_callable=AsyncMock):
+        await bx._search_sveltekit_json_api("auto", set())
+
+    for expected in ("turtles of grayskull", "he-man", "skeletor", "motu", "grayskull", "cartoon"):
+        assert expected in queried_terms
+
+
+@pytest.mark.asyncio
+async def test_vinted_filters_non_motu_collateral_in_memory_and_amazon_wishlist_asin_watch():
+    v = VintedScraper()
+    html = """
+    <div>
+      <a data-testid="product-item-id-2001--overlay-link" href="/items/2001-motu-origins-orko" title="MOTU Origins Orko Mattel, Marca: Mattel, 22,00 €"></a>
+      <span data-testid="product-item-id-2001--price-text">22,00 €</span>
+      <a data-testid="product-item-id-2002--overlay-link" href="/items/2002-big-jim-mattel" title="Big Jim Aventurero Mattel, Marca: Mattel, 35,00 €"></a>
+      <span data-testid="product-item-id-2002--price-text">35,00 €</span>
+      <a data-testid="product-item-id-2003--overlay-link" href="/items/2003-taza-he-man" title="Taza He-Man Masters of the Universe, Marca: Mattel, 10,00 €"></a>
+      <span data-testid="product-item-id-2003--price-text">10,00 €</span>
+    </div>
+    """
+    mock_session = AsyncMock()
+    mock_session.get = AsyncMock(return_value=SimpleNamespace(status_code=200, text=html))
+    mock_session.close = AsyncMock()
+
+    with patch("src.infrastructure.scrapers.vinted_scraper.AsyncSession", return_value=mock_session), \
+         patch("asyncio.sleep", new_callable=AsyncMock):
+        v_offers = await v.search("motu origins")
+
+    assert len(v_offers) == 1
+    assert v_offers[0].url == "https://www.vinted.es/items/2001-motu-origins-orko"
+
+    # Amazon Wishlist ASIN watch: free curl_cffi only, keeps only matching target ASIN
+    amz = AmazonScraper()
+    watch_calls: list[tuple[str, bool, int]] = []
+
+    async def fake_fast(url, search_query, use_scraperapi=False, max_pages=3):
+        watch_calls.append((search_query, use_scraperapi, max_pages))
+        if search_query == "B089P4VYXT":
+            return [
+                ScrapedOffer(
+                    product_name="Masters of the Universe Origins Tri-Klops",
+                    price=24.99,
+                    url="https://www.amazon.es/dp/B089P4VYXT",
+                    shop_name="Amazon.es",
+                    asin="B089P4VYXT",
+                ),
+                ScrapedOffer(
+                    product_name="Sponsored Other Figure",
+                    price=19.99,
+                    url="https://www.amazon.es/dp/B0OTHER999",
+                    shop_name="Amazon.es",
+                    asin="B0OTHER999",
+                ),
+            ]
+        return [
+            ScrapedOffer(
+                product_name="Masters of the Universe Origins He-Man",
+                price=18.99,
+                url="https://www.amazon.es/dp/B0ALREADY1",
+                shop_name="Amazon.es",
+                asin="B0ALREADY1",
+            )
+        ]
+
+    with patch.object(amz, "_fast_infiltration", side_effect=fake_fast), \
+         patch.object(amz, "_load_priority_catalog_asins", return_value=["B0ALREADY1", "B089P4VYXT"]), \
+         patch("asyncio.sleep", new_callable=AsyncMock):
+        amz_offers = await amz.search("auto")
+
+    found_asins = {o.asin for o in amz_offers}
+    assert found_asins == {"B0ALREADY1", "B089P4VYXT"}
+    assert ("B089P4VYXT", False, 1) in watch_calls
+    assert not any(q == "B0ALREADY1" for q, _, _ in watch_calls)
