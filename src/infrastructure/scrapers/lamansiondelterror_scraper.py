@@ -38,11 +38,13 @@ class LaMansionDelTerrorScraper(BaseScraper):
 
         for search_term in terms:
             encoded = search_term.replace(" ", "+")
-            offers = await self._scrape_all_pages_curl(encoded, seen_urls)
-            if not offers:
+            all_offers.extend(await self._scrape_all_pages_curl(encoded, seen_urls))
+
+        if not all_offers and not self.blocked:
+            for search_term in terms:
+                encoded = search_term.replace(" ", "+")
                 self._log("🎭 Fallback: Iniciando Playwright...")
-                offers = await self._scrape_all_pages_playwright(encoded, seen_urls)
-            all_offers.extend(offers)
+                all_offers.extend(await self._scrape_all_pages_playwright(encoded, seen_urls))
 
         self.items_scraped = len(all_offers)
         self._log(f"📊 [{self.shop_name}] Total extraído: {len(all_offers)} ofertas.")
@@ -98,52 +100,52 @@ class LaMansionDelTerrorScraper(BaseScraper):
 
         offers: List[ScrapedOffer] = []
 
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
-            context = await browser.new_context(
-                user_agent=self._get_random_header()["User-Agent"]
-            )
-            page = await context.new_page()
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                context = await browser.new_context(
+                    user_agent=self._get_random_header()["User-Agent"]
+                )
+                page = await context.new_page()
 
-            try:
-                for page_num in range(1, self.max_pages + 1):
-                    url = f"{self.search_base}{encoded_query}&page={page_num}"
-                    if not await self._safe_navigate(page, url):
-                        break
+                try:
+                    for page_num in range(1, self.max_pages + 1):
+                        url = f"{self.search_base}{encoded_query}&page={page_num}"
+                        if not await self._safe_navigate(page, url):
+                            break
 
-                    await asyncio.sleep(2.0)
-                    html = await page.content()
-                    page_offers = [o for o in self._parse_listing(html) if o.url not in seen_urls]
+                        await asyncio.sleep(2.0)
+                        html = await page.content()
+                        page_offers = [o for o in self._parse_listing(html) if o.url not in seen_urls]
 
-                    if not page_offers:
-                        break
+                        if not page_offers:
+                            break
 
-                    for o in page_offers:
-                        seen_urls.add(o.url)
-                    offers.extend(page_offers)
-                    self._log(f"📄 [{self.shop_name}] Página {page_num} [Playwright]: {len(page_offers)} ofertas en stock extraídas.")
+                        for o in page_offers:
+                            seen_urls.add(o.url)
+                        offers.extend(page_offers)
+                        self._log(f"📄 [{self.shop_name}] Página {page_num} [Playwright]: {len(page_offers)} ofertas en stock extraídas.")
 
-                    soup = BeautifulSoup(html, "html.parser")
-                    active_page_tag = soup.select_one(".pagination .page-link.active")
-                    if active_page_tag:
-                        text = active_page_tag.get_text(strip=True)
-                        match = re.search(r"de\s+(\d+)", text, re.I)
-                        if match:
-                            total_pages = int(match.group(1))
-                            if page_num >= total_pages:
-                                break
+                        soup = BeautifulSoup(html, "html.parser")
+                        active_page_tag = soup.select_one(".pagination .page-link.active")
+                        if active_page_tag:
+                            text = active_page_tag.get_text(strip=True)
+                            match = re.search(r"de\s+(\d+)", text, re.I)
+                            if match:
+                                total_pages = int(match.group(1))
+                                if page_num >= total_pages:
+                                    break
 
-                    next_arrow = soup.select_one(".pagination i.fa-angle-right, .pagination i.fa-chevron-right")
-                    if not next_arrow:
-                        break
+                        next_arrow = soup.select_one(".pagination i.fa-angle-right, .pagination i.fa-chevron-right")
+                        if not next_arrow:
+                            break
 
-                    await self._random_sleep(1.0, 2.5)
-
-            except Exception as e:
-                self._log(f"❌ Error Playwright La Mansión del Terror: {e}", level="error")
-                self.errors += 1
-            finally:
-                await browser.close()
+                        await self._random_sleep(1.0, 2.5)
+                finally:
+                    await browser.close()
+        except Exception as e:
+            self._log(f"❌ Error Playwright La Mansión del Terror: {e}", level="error")
+            self.errors += 1
 
         return offers
 

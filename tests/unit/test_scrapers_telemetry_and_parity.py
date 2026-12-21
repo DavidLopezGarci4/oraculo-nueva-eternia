@@ -261,6 +261,12 @@ async def test_http_and_hybrid_scrapers_log_page_and_total_with_shop_prefix(monk
     from src.infrastructure.scrapers.amazon_scraper import AmazonScraper
     from src.infrastructure.scrapers.smythstoys_scraper import SmythsToysScraper
 
+    import playwright.async_api as pw_mod
+
+    def _forbid_playwright():
+        raise AssertionError("HTTP fast-path test must not launch Playwright")
+
+    monkeypatch.setattr(pw_mod, "async_playwright", _forbid_playwright)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
 
     # 1. Fantasia
