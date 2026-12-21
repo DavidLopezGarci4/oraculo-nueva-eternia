@@ -17,7 +17,7 @@ on:
 
 jobs:
   scrape:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
@@ -36,6 +36,27 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          for f in /etc/apt/sources.list.d/*; do
+            [ -f "$f" ] || continue
+            if grep -q "packages.microsoft.com" "$f" 2>/dev/null; then
+              echo "🧹 Eliminando fuente APT preinstalada defectuosa: $f"
+              sudo rm -f "$f"
+            fi
+          done
+          if [ -f /etc/apt/sources.list ] && grep -q "packages.microsoft.com" /etc/apt/sources.list 2>/dev/null; then
+            sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+          fi
+          if ! sudo apt-get update; then
+            echo "⚠️ Detectado repositorio APT de terceros defectuoso; conservando solo fuentes oficiales de Ubuntu..."
+            for f in /etc/apt/sources.list.d/*; do
+              [ -f "$f" ] || continue
+              case "$(basename "$f")" in
+                ubuntu.sources|ubuntu.list|official*) continue ;;
+              esac
+              sudo rm -f "$f"
+            done
+            sudo apt-get update
+          fi
           python -m playwright install --with-deps chromium
           
       - name: Verify Supabase RLS & Zero Public Exposure

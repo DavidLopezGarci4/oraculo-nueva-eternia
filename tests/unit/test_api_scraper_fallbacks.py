@@ -652,3 +652,32 @@ def test_wallapop_jobs_submit_preserves_multishop_names(client):
         with SessionCloud() as db:
             db.query(PendingMatchModel).filter(PendingMatchModel.url.in_(urls)).delete(synchronize_session=False)
             db.commit()
+
+
+# ─── 8. GitHub Actions Workflow Runner & APT Resilience ───────────────────────
+
+def test_scrapers_workflow_pins_ubuntu_lts_and_sanitizes_microsoft_apt_sources():
+    from pathlib import Path
+    import yaml
+
+    wf_path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "scrapers.yml"
+    data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+
+    scrape_job = data["jobs"]["scrape"]
+    assert scrape_job["runs-on"] == "ubuntu-24.04"
+
+    install_steps = [
+        step for step in (scrape_job.get("steps") or [])
+        if step.get("name") == "Install dependencies"
+    ]
+    assert len(install_steps) == 1
+    run_script = install_steps[0]["run"]
+
+    idx_ms = run_script.find("packages.microsoft.com")
+    idx_ubuntu = run_script.find("ubuntu.sources")
+    idx_pw = run_script.find("playwright install --with-deps chromium")
+
+    assert idx_ms != -1, "Missing Microsoft APT sanitizer before Playwright install"
+    assert idx_ubuntu != -1, "APT fallback must preserve ubuntu.sources"
+    assert idx_pw != -1, "Missing playwright install --with-deps chromium"
+    assert idx_ms < idx_pw and idx_ubuntu < idx_pw
