@@ -5,6 +5,42 @@
  */
 
 const DEFAULT_SERVER_URL = 'http://localhost:8000';
+const SEND_CHUNK_SIZE = 150;
+const accumulatedProducts = new Map();
+
+function getCurrentRouteKey() {
+    return `${window.location.origin}${window.location.pathname}${window.location.search}`;
+}
+
+let _lastRouteKey = getCurrentRouteKey();
+
+function resetAccumulatorIfRouteChanged() {
+    const currentKey = getCurrentRouteKey();
+    if (currentKey !== _lastRouteKey) {
+        _lastRouteKey = currentKey;
+        accumulatedProducts.clear();
+    }
+}
+
+function harvestAndAccumulateProducts() {
+    resetAccumulatorIfRouteChanged();
+    const visibleProducts = extractProducts();
+    visibleProducts.forEach((item) => {
+        if (!item || !item.url) return;
+        const prev = accumulatedProducts.get(item.url);
+        if (!prev) {
+            accumulatedProducts.set(item.url, item);
+        } else {
+            accumulatedProducts.set(item.url, {
+                ...prev,
+                ...item,
+                title: item.title && item.title.length >= (prev.title || '').length ? item.title : prev.title,
+                imageUrl: item.imageUrl || prev.imageUrl || null
+            });
+        }
+    });
+    return Array.from(accumulatedProducts.values());
+}
 
 function detectStore(hostname) {
     const host = (hostname || '').toLowerCase();
@@ -428,7 +464,7 @@ function createOracleButton() {
 }
 
 function updateCounter() {
-    const products = extractProducts();
+    const products = harvestAndAccumulateProducts();
     const counter = document.getElementById('oraculo-counter');
     if (counter) {
         counter.textContent = products.length;
@@ -437,7 +473,7 @@ function updateCounter() {
 }
 
 async function handleSendToOraculo() {
-    const products = extractProducts();
+    const products = harvestAndAccumulateProducts();
 
     if (products.length === 0) {
         showNotification('No se encontraron productos en esta página', 'warning');
@@ -453,27 +489,37 @@ async function handleSendToOraculo() {
     }
 
     try {
-        showNotification(`Enviando ${products.length} productos...`, 'info');
+        const totalChunks = Math.ceil(products.length / SEND_CHUNK_SIZE);
+        let totalImported = 0;
+        let totalPriceUpdated = 0;
 
-        const response = await fetch(`${serverUrl}/api/wallapop/import`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-Extension-Key': config.apiKey
-            },
-            body: JSON.stringify({ products })
-        });
+        for (let i = 0; i < totalChunks; i++) {
+            const chunk = products.slice(i * SEND_CHUNK_SIZE, (i + 1) * SEND_CHUNK_SIZE);
+            const progressLabel = totalChunks > 1 ? ` (lote ${i + 1}/${totalChunks})` : '';
+            showNotification(`Enviando ${products.length} productos${progressLabel}...`, 'info');
 
-        if (response.ok) {
+            const response = await fetch(`${serverUrl}/api/wallapop/import`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Extension-Key': config.apiKey
+                },
+                body: JSON.stringify({ products: chunk })
+            });
+
+            if (!response.ok) {
+                throw new Error(`Error ${response.status}`);
+            }
+
             const result = await response.json();
-            const updatedCount = result.price_updated || 0;
-            const msg = updatedCount > 0
-                ? `✅ ${result.imported} nuevas al Purgatorio · ${updatedCount} precios actualizados`
-                : `✅ ${result.imported} productos enviados al Purgatorio`;
-            showNotification(msg, 'success');
-        } else {
-            throw new Error(`Error ${response.status}`);
+            totalImported += result.imported || 0;
+            totalPriceUpdated += result.price_updated || 0;
         }
+
+        const msg = totalPriceUpdated > 0
+            ? `✅ ${totalImported} nuevas al Purgatorio · ${totalPriceUpdated} precios actualizados (${products.length} capturados)`
+            : `✅ ${totalImported} productos enviados al Purgatorio (${products.length} capturados)`;
+        showNotification(msg, 'success');
     } catch (error) {
         console.error('[Oráculo] Error enviando:', error);
         const textData = products.map(p => `${p.title} | ${p.price} | ${p.url}`).join('\n');
@@ -501,15 +547,22 @@ function showNotification(message, type = 'info') {
 }
 
 let _debounceTimer = null;
-let _lastKnownHref = window.location.href;
+let _scrollThrottleTimer = null;
 
 function ensureButtonAndCounter() {
     const store = detectStore(window.location.hostname);
     if (!store) return;
 
-    if (shouldActivateOnPage(store, window.location.pathname) || extractProducts().length > 0) {
+    resetAccumulatorIfRouteChanged();
+    const accumulated = harvestAndAccumulateProducts();
+
+    if (shouldActivateOnPage(store, window.location.pathname) || accumulated.length > 0) {
         createOracleButton();
-        updateCounter();
+        const counter = document.getElementById('oraculo-counter');
+        if (counter) {
+            counter.textContent = accumulated.length;
+            counter.style.display = accumulated.length > 0 ? 'flex' : 'none';
+        }
     }
 }
 
@@ -517,16 +570,21 @@ function init() {
     ensureButtonAndCounter();
 
     const observer = new MutationObserver(() => {
-        if (window.location.href !== _lastKnownHref) {
-            _lastKnownHref = window.location.href;
-        }
         if (_debounceTimer) clearTimeout(_debounceTimer);
-        _debounceTimer = setTimeout(ensureButtonAndCounter, 400);
+        _debounceTimer = setTimeout(ensureButtonAndCounter, 350);
     });
 
     if (document.body) {
         observer.observe(document.body, { childList: true, subtree: true });
     }
+
+    window.addEventListener('scroll', () => {
+        if (_scrollThrottleTimer) return;
+        _scrollThrottleTimer = setTimeout(() => {
+            _scrollThrottleTimer = null;
+            ensureButtonAndCounter();
+        }, 350);
+    }, { passive: true });
 }
 
 if (document.readyState === 'loading') {

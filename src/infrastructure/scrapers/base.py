@@ -379,5 +379,69 @@ class BaseScraper(ABC):
                 return True
         return False
 
+    @staticmethod
+    def _normalize_known_url(url: str) -> str:
+        """Normaliza una URL para comparaciones de watermark (sin querystring, hash ni barra final)."""
+        if not url:
+            return ""
+        return str(url).split("?")[0].split("#")[0].rstrip("/").lower()
+
+    def _load_known_urls(
+        self,
+        shop_name: Optional[str] = None,
+        url_domain_hint: Optional[str] = None,
+        max_per_table: int = 5000,
+    ) -> set[str]:
+        """
+        Carga URLs normalizadas ya conocidas en BD (offers + pending_matches + blackcluded_items)
+        para habilitar parada temprana (watermark) en búsquedas ordenadas por novedades.
+        Best-effort: devuelve set() si la BD no está disponible o en tests offline sin BD en memoria.
+        """
+        target_shop = shop_name or self.shop_name
+        try:
+            from src.domain.models import BlackcludedItemModel, OfferModel, PendingMatchModel
+            from src.infrastructure.database_cloud import SessionCloud
+
+            if os.environ.get("PYTEST_CURRENT_TEST"):
+                bind = getattr(SessionCloud, "kw", {}).get("bind")
+                bind_url = str(getattr(bind, "url", "")) if bind is not None else ""
+                if "memory" not in bind_url:
+                    return set()
+
+            known: set[str] = set()
+            with SessionCloud() as db:
+                offer_rows = (
+                    db.query(OfferModel.url)
+                    .filter(OfferModel.shop_name == target_shop)
+                    .order_by(OfferModel.id.desc())
+                    .limit(max_per_table)
+                    .all()
+                )
+                pending_rows = (
+                    db.query(PendingMatchModel.url)
+                    .filter(PendingMatchModel.shop_name == target_shop)
+                    .order_by(PendingMatchModel.id.desc())
+                    .limit(max_per_table)
+                    .all()
+                )
+                black_rows = []
+                if url_domain_hint:
+                    black_rows = (
+                        db.query(BlackcludedItemModel.url)
+                        .filter(BlackcludedItemModel.url.ilike(f"%{url_domain_hint}%"))
+                        .order_by(BlackcludedItemModel.id.desc())
+                        .limit(max_per_table)
+                        .all()
+                    )
+
+            for rows in (offer_rows, pending_rows, black_rows):
+                for (raw_url,) in rows:
+                    norm = self._normalize_known_url(raw_url)
+                    if norm:
+                        known.add(norm)
+            return known
+        except Exception:
+            return set()
+
 
 # end of file

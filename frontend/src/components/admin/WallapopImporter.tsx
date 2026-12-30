@@ -147,13 +147,13 @@ const WallapopImporter: React.FC = () => {
 
             {/* Link a Wallapop */}
             <a
-                href="https://es.wallapop.com/app/search?keywords=motu%20origins"
+                href="https://es.wallapop.com/app/search?keywords=motu%20origins&order_by=newest"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="mt-3 flex items-center justify-center gap-2 text-sm text-slate-400 hover:text-amber-400 transition-colors"
             >
                 <ExternalLink className="w-4 h-4" />
-                Abrir Wallapop en nueva pestaña
+                Abrir Wallapop (novedades) en nueva pestaña
             </a>
         </div>
     );

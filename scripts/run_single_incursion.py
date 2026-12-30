@@ -20,7 +20,7 @@ SUPPORTED_SCRAPERS = [
 
 def get_scraper_class(name: str):
     from src.infrastructure.scrapers.smythstoys_scraper import SmythsToysScraper
-    from src.infrastructure.scrapers.wallapop_scraper import WallapopScraper
+    from src.infrastructure.scrapers.wallapop_manual_scraper import WallapopManualScraper
     from src.infrastructure.scrapers.amazon_scraper import AmazonScraper
     from src.infrastructure.scrapers.ebay_scraper import EbayScraper
     from src.infrastructure.scrapers.vinted_scraper import VintedScraper
@@ -28,7 +28,7 @@ def get_scraper_class(name: str):
     
     scrapers = {
         "SmythsToys": SmythsToysScraper,
-        "Wallapop": WallapopScraper,
+        "Wallapop": WallapopManualScraper,
         "Amazon": AmazonScraper,
         "Ebay": EbayScraper,
         "Vinted": VintedScraper,
@@ -66,7 +66,16 @@ async def execute_scraper(scraper_name: str, query: str = "auto", persist: bool 
                 from src.infrastructure.scrapers.pipeline import ScrapingPipeline
                 print(f"💾 Guardando resultados de {scraper_name} en Supabase...")
                 pipeline = ScrapingPipeline([])
-                saved_count = pipeline.update_database(offers, shop_names=[scraper.shop_name])
+                allow_deact = (
+                    (query == "auto")
+                    and not bool(getattr(scraper, "blocked", False))
+                    and not bool(getattr(scraper, "is_partial_scan", False))
+                )
+                saved_count = pipeline.update_database(
+                    offers,
+                    shop_names=[scraper.shop_name],
+                    allow_deactivation=allow_deact,
+                )
                 print(f"✅ ¡Guardado completado! {saved_count} nuevas ofertas añadidas/actualizadas.")
             except Exception as dbe:
                 print(f"⚠️ Error al persistir en base de datos: {dbe}")

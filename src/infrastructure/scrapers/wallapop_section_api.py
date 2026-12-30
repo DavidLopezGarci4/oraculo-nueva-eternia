@@ -15,6 +15,7 @@ from typing import Callable, List, Optional, Any, Dict
 
 from curl_cffi.requests import AsyncSession
 
+from src.core.vintage_utils import is_excluded_motu_merchandise
 from src.infrastructure.scrapers.base import ScrapedOffer
 
 logger = logging.getLogger(__name__)
@@ -36,8 +37,12 @@ class SectionSearchResult:
     next_page: Optional[str] = None
 
 
-def build_section_params(query: str, next_page: Optional[str] = None) -> Dict[str, Any]:
-    """Genera los parámetros para búsqueda inicial o paginación por token."""
+def build_section_params(
+    query: str,
+    next_page: Optional[str] = None,
+    order_by: str = "newest",
+) -> Dict[str, Any]:
+    """Genera los parámetros para búsqueda inicial (por defecto novedades) o paginación por token."""
     if next_page:
         return {"next_page": next_page}
     return {
@@ -45,7 +50,7 @@ def build_section_params(query: str, next_page: Optional[str] = None) -> Dict[st
         "source": "deep_link",
         "latitude": "40.4153",
         "longitude": "-3.694",
-        "order_by": "most_relevance",
+        "order_by": order_by,
         "search_country": "ES",
         "section_type": "organic_search_results",
     }
@@ -127,7 +132,12 @@ def parse_section_items(items: List[Dict[str, Any]], shop_name: str = "Wallapop"
         if price_val <= 0:
             continue
 
-        # Filtro de ruido
+        # Descartar artículos ya vendidos explícitamente
+        flags = obj.get("flags")
+        if isinstance(flags, dict) and flags.get("sold") is True:
+            continue
+
+        # Filtro de ruido y merchandising no coleccionable
         title_lower = title_clean.lower()
         if any(kw in title_lower for kw in JUNK_KEYWORDS):
             continue
@@ -137,6 +147,8 @@ def parse_section_items(items: List[Dict[str, Any]], shop_name: str = "Wallapop"
             continue
 
         full_url = f"https://es.wallapop.com/item/{slug}"
+        if is_excluded_motu_merchandise(title_clean, full_url):
+            continue
         image_url = extract_image_url(obj)
 
         offer = ScrapedOffer(
@@ -190,6 +202,7 @@ async def search_wallapop_section(
     next_page: Optional[str] = None,
     log_callback: Optional[Callable[[str], None]] = None,
     shop_name_override: Optional[str] = None,
+    order_by: str = "newest",
 ) -> SectionSearchResult:
     """
     Ejecuta una petición orgánica contra /api/v3/search/section de Wallapop.
@@ -204,7 +217,7 @@ async def search_wallapop_section(
             except Exception:
                 pass
 
-    params = build_section_params(query, next_page=next_page)
+    params = build_section_params(query, next_page=next_page, order_by=order_by)
     headers = build_section_headers()
 
     kwargs: Dict[str, Any] = {

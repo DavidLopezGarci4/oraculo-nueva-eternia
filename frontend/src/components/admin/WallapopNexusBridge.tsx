@@ -81,7 +81,7 @@ const WallapopNexusBridge: React.FC = () => {
                 </div>
                 <div>
                     <h3 className="text-lg font-semibold text-white">Wallapop Alternativo (Nexus Bridge)</h3>
-                    <p className="text-sm text-slate-400">API v3 firmada (X-Signature) + resolución vía IP residencial</p>
+                    <p className="text-sm text-slate-400">API v3 por novedades (watermark + circuit breaker) y resolución vía IP residencial</p>
                 </div>
             </div>
 
@@ -95,7 +95,7 @@ const WallapopNexusBridge: React.FC = () => {
                 </p>
                 <ul className="text-slate-400 text-xs leading-relaxed list-disc list-inside space-y-1">
                     <li><strong className="text-white/80">Incursión Directa</strong>: intenta ya mismo la API firmada desde el servidor (funciona si hay <code className="text-cyan-400">WALLAPOP_RESIDENTIAL_PROXY</code> configurado).</li>
-                    <li><strong className="text-white/80">Nexus Local Bridge</strong>: encola el trabajo para que lo resuelva un worker en tu PC (IP residencial, gratis). Ejecuta <code className="text-cyan-400">.\run_nexus_bridge.ps1</code> en tu máquina y déjalo corriendo.</li>
+                    <li><strong className="text-white/80">Nexus Local Bridge</strong>: encola el trabajo para que lo resuelva un worker en tu PC (IP residencial, gratis). Ejecuta <code className="text-cyan-400">.\oraculo.ps1</code> (<strong className="text-white/80">Opción [4]</strong>) en tu máquina y déjalo corriendo.</li>
                 </ul>
             </div>
 
@@ -105,7 +105,7 @@ const WallapopNexusBridge: React.FC = () => {
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     aria-label="Consulta de búsqueda para Wallapop"
-                    placeholder="auto (masters del universo origins, motu origins...)"
+                    placeholder="auto (motu origins, masters of the universe origins, motu + rotativa)"
                     className="flex-1 bg-slate-900 border border-slate-600 rounded-lg px-4 py-2.5 text-white placeholder-slate-500 text-sm focus:outline-none focus:border-cyan-500"
                 />
                 <button

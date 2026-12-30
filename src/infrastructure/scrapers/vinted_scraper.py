@@ -19,11 +19,37 @@ class VintedScraper(BaseScraper):
     """
     
     CATALOG_URL = "https://www.vinted.es/catalog"
-    
+
+    AUTO_QUERIES = [
+        # Búsquedas enfocadas a MOTU Origins (sin 'mattel origins' para evitar Barbie/Hot Wheels)
+        ("motu origins", 2),
+        ("masters of the universe origins", 2),
+        ("maitres de l'univers origins", 2),
+        ("masters del universo origins", 1),
+        ("he-man origins", 1),
+        ("turtles of grayskull", 1),
+    ]
+
+    ROTATING_EXTRA_QUERIES = [
+        ("motu cartoon", 1),
+        ("masters of the universe filmation", 1),
+    ]
+
+    WATERMARK_MIN_ITEMS = 5
+    WATERMARK_KNOWN_RATIO = 0.85
+
     USER_AGENTS = [
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     ]
+
+    @classmethod
+    def _get_auto_queries(cls, now: Optional[datetime] = None) -> List[tuple[str, int]]:
+        """Devuelve la batería base + 1 consulta rotativa por franja (mañana/tarde) sin inflar peticiones."""
+        ref = now or datetime.now(timezone.utc)
+        slot = (ref.timetuple().tm_yday * 2) + (0 if ref.hour < 12 else 1)
+        extra = cls.ROTATING_EXTRA_QUERIES[slot % len(cls.ROTATING_EXTRA_QUERIES)]
+        return [*cls.AUTO_QUERIES, extra]
     
     def __init__(self):
         super().__init__(shop_name="Vinted", base_url="https://www.vinted.es")
@@ -46,6 +72,8 @@ class VintedScraper(BaseScraper):
             self._log(f"⚠️ Error inicializando sesión de Vinted: {e}", level="warning")
 
     async def search(self, query: str) -> List[ScrapedOffer]:
+        self.blocked = False
+        self.is_partial_scan = False
         offers = []
         seen_ids = set()
         seen_urls = set()
@@ -57,17 +85,17 @@ class VintedScraper(BaseScraper):
 
         # 1. Configuración inteligente de palabras clave y límites de página
         if query == "auto":
-            queries_config = [
-                # Búsquedas enfocadas a MOTU Origins (sin 'mattel origins' para evitar Barbie/Hot Wheels)
-                ("motu origins", 2),
-                ("masters of the universe origins", 2),
-                ("masters del universo origins", 2),
-                ("he-man origins", 2),
-                ("turtles of grayskull", 1),
-            ]
+            queries_config = self._get_auto_queries()
         else:
             queries_config = [(query, self.max_pages)]
-            
+
+        known_urls = await asyncio.to_thread(self._load_known_urls, self.shop_name, "vinted.")
+        known_item_ids = set()
+        for ku in known_urls:
+            m_id = re.search(r"/items/(\d+)", ku)
+            if m_id:
+                known_item_ids.add(m_id.group(1))
+
         try:
             await self._init_session()
             
@@ -113,6 +141,7 @@ class VintedScraper(BaseScraper):
                         self._log(f"🎁 Vinted: Hallados {len(overlay_links)} items en página {page} para '{search_query}'.")
                         
                         page_count = 0
+                        known_on_page = 0
                         for link in overlay_links:
                             try:
                                 href = link.get("href", "")
@@ -124,6 +153,10 @@ class VintedScraper(BaseScraper):
 
                                 clean_href = href.split("?")[0]
                                 url = f"https://www.vinted.es{clean_href}" if clean_href.startswith("/") else clean_href
+
+                                norm_url = self._normalize_known_url(url)
+                                if (item_id and item_id in known_item_ids) or norm_url in known_urls:
+                                    known_on_page += 1
 
                                 if (item_id and item_id in seen_ids) or url in seen_urls:
                                     continue
@@ -203,9 +236,24 @@ class VintedScraper(BaseScraper):
                         self._log(
                             f"📄 [{self.shop_name}] '{search_query}' - Página {page}: {page_count} ofertas válidas (de {len(overlay_links)} anuncios)."
                         )
-                        
+
+                        # Parada temprana por watermark: si la página ya es casi toda conocida en BD, evita pedir páginas siguientes
+                        if (
+                            page < pages_limit
+                            and (known_urls or known_item_ids)
+                            and len(overlay_links) >= self.WATERMARK_MIN_ITEMS
+                            and (known_on_page / len(overlay_links)) >= self.WATERMARK_KNOWN_RATIO
+                        ):
+                            self.is_partial_scan = True
+                            self._log(
+                                f"⏭️ [{self.shop_name}] Watermark alcanzado en '{search_query}' pág. {page} "
+                                f"({known_on_page}/{len(overlay_links)} ya conocidos). Saltando páginas restantes."
+                            )
+                            break
+
                         # Retardo de cortesía entre páginas
-                        await asyncio.sleep(random.uniform(2.0, 3.5))
+                        if page < pages_limit:
+                            await asyncio.sleep(random.uniform(2.0, 3.5))
                     
                     # Si quedan consultas por realizar, hacemos una pausa mayor
                     if not self.blocked:
