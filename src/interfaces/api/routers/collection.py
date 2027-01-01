@@ -188,6 +188,36 @@ def export_excel(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.get("/api/guardian/export/excel/unacquired")
+def export_excel_unacquired(
+    user_id: int = 1,
+    current_user: UserModel = Depends(get_current_user),
+):
+    user_id = _scope_user_id(current_user, user_id)
+    try:
+        from src.application.services.guardian_service import GuardianService
+
+        with SessionCloud() as db:
+            file_path = GuardianService.export_unacquired_origins_to_excel(db, user_id)
+
+        if not os.path.exists(file_path):
+            raise HTTPException(
+                status_code=500, detail="Error al generar el archivo Excel de no adquiridos"
+            )
+
+        return FileResponse(
+            path=file_path,
+            filename=os.path.basename(file_path),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Excel Unacquired Export failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @router.get("/api/guardian/export/excel/vintage")
 def export_excel_vintage(
     user_id: int = 1,

@@ -138,6 +138,38 @@ class GuardianService:
         return str(export_path)
 
     @staticmethod
+    def export_unacquired_origins_to_excel(db: Session, user_id: int) -> str:
+        """
+        Generates a fresh single-sheet Excel export (`Origins_No_Adquiridos`) listing ONLY
+        Origins (modern) articles that the user does not currently own (`acquired=True`),
+        containing strictly Name, Wave, Year, and Detail Link ordered by Name, Year, and Retail.
+        """
+        from src.application.services.catalog_excel_service import CatalogExcelService
+        from src.domain.models import UserModel
+
+        user = db.query(UserModel).filter(UserModel.id == user_id).first()
+        username = user.username if user else f"user_{user_id}"
+        safe_username = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in username) or f"user_{user_id}"
+
+        project_root = Path(__file__).resolve().parent.parent.parent.parent
+        master_excel = project_root / "data" / "MOTU" / "lista_MOTU.xlsx"
+
+        temp_dir = Path("data/temp_exports")
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        export_filename = f"No_Adquiridos_Origins_{safe_username}_{datetime.now().strftime('%Y%m%d')}.xlsx"
+        export_path = temp_dir / export_filename
+
+        CatalogExcelService.export_unacquired_origins_excel_from_db(
+            db,
+            export_path,
+            user_id=user.id if user else user_id,
+            reference_excel_path=master_excel if master_excel.exists() else None,
+        )
+
+        logger.info(f"🛡️ Guardian: Unacquired Origins Excel export ready for user {username} at {export_path}")
+        return str(export_path)
+
+    @staticmethod
     def export_vintage_collection_to_excel(db: Session, user_id: int, include_personal: bool = False) -> str:
         """
         Generates a fresh, canonical, duplicate-free Excel export of the user's Vintage collection

@@ -255,6 +255,19 @@ export const exportCollectionExcel = async (
     return filename;
 };
 
+export const exportUnacquiredOriginsExcel = async (
+    userId: number = 2,
+    username?: string
+): Promise<string> => {
+    const response = await adminAxios.get(`/guardian/export/excel/unacquired?user_id=${userId}`, {
+        responseType: 'blob'
+    });
+    const fallbackName = `No_Adquiridos_Origins_${sanitizeExportSlug(username, `user_${userId}`)}_${formatExportDateTag()}.xlsx`;
+    const filename = resolveDownloadFilename(response.headers as Record<string, unknown>, fallbackName);
+    triggerBlobDownload(new Blob([response.data], { type: EXCEL_MIME_TYPE }), filename);
+    return filename;
+};
+
 export const exportCollectionExcelVintage = async (
     userId: number = 2,
     username?: string,

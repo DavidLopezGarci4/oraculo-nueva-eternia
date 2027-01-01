@@ -19,6 +19,8 @@ from src.application.services.catalog_consolidation_service import (
 from src.application.services.catalog_excel_service import (
     EXCEL_COLUMNS,
     PERSONAL_EXCEL_COLUMNS,
+    UNACQUIRED_EXCEL_COLUMNS,
+    UNACQUIRED_SHEET_NAME,
     CatalogExcelService,
 )
 from src.application.services.excel_manager import ExcelManager
@@ -1015,5 +1017,387 @@ def test_excel_sync_endpoint_materializes_modern_and_vintage_from_db(client, mon
         assert rows_v.get("92002") == "No"
     finally:
         wb_v.close()
+
+
+def test_unacquired_origins_excel_excludes_owned_and_vintage_and_formats_columns(tmp_path):
+    Session = _make_fk_sqlite_session()
+    with Session() as db:
+        u1 = UserModel(username="David", email="david@unacq.test", hashed_password="x", role="admin")
+        u2 = UserModel(username="CollectorB", email="colb@unacq.test", hashed_password="x", role="viewer")
+        db.add_all([u1, u2])
+        db.flush()
+
+        # Seed figures across multiple Origins sub-lines in scrambled order to verify
+        # single-sheet consolidation and strict sorting by Name -> Year -> numeric Retail
+        p_owned = ProductModel(
+            name="Beast Man",
+            figure_id="2394",
+            sub_category="Origins",
+            variant_name="1",
+            release_year=2020,
+            retail_price=14.99,
+            is_vintage=False,
+        )
+        p_wished_sk = ProductModel(
+            name="Skeletor",
+            figure_id="2397",
+            sub_category="Origins",
+            variant_name="1",
+            release_year=2020,
+            retail_price=14.99,
+            is_vintage=False,
+        )
+        p_deluxe_ba = ProductModel(
+            name="Battle Armor He-Man",
+            figure_id="2419",
+            sub_category="Origins Deluxe",
+            variant_name="Deluxe 1",
+            release_year=None,  # Filled via reference Excel fallback (2021)
+            retail_price=0.0,
+            is_vintage=False,
+        )
+        # Identical Name "He-Man" across distinct Origins sub-lines to verify Year & numeric Retail ordering
+        p_hm_2021_100 = ProductModel(
+            name="He-Man",
+            figure_id="2503",
+            sub_category="Origins Exclusives",
+            variant_name="Exclusive Pack",
+            release_year=2021,
+            retail_price=100.0,
+            is_vintage=False,
+        )
+        p_hm_2021_19_ref = ProductModel(
+            name="He-Man",
+            figure_id="2502",
+            sub_category="Origins Deluxe",
+            variant_name="Deluxe Wave",
+            release_year=2021,
+            retail_price=0.0,  # Fallback to reference Excel "$19.99"
+            is_vintage=False,
+        )
+        p_hm_2021_no_retail = ProductModel(
+            name="He-Man",
+            figure_id="2504",
+            sub_category="Turtles of Grayskull",
+            variant_name="Promo",
+            release_year=2021,
+            retail_price=None,  # Missing retail must sort AFTER valid retail prices
+            is_vintage=False,
+        )
+        p_hm_2021_14 = ProductModel(
+            name="He-Man",
+            figure_id="2501",
+            sub_category="Origins",
+            variant_name="Wave 2",
+            release_year=2021,
+            retail_price=14.99,
+            is_vintage=False,
+        )
+        p_hm_2020 = ProductModel(
+            name="He-Man",
+            figure_id="2393",
+            sub_category="Stranger Things Crossover",
+            variant_name="Wave 1",
+            release_year=2020,
+            retail_price=24.99,
+            is_vintage=False,
+        )
+        p_hm_no_year = ProductModel(
+            name="He-Man",
+            figure_id="2505",
+            sub_category="Thundercats Crossover",
+            variant_name="TBA",
+            release_year=None,  # Missing Year must sort AFTER valid Years
+            retail_price=14.99,
+            is_vintage=False,
+        )
+        p_vintage = ProductModel(
+            name="Vintage Beast Man",
+            figure_id="80001",
+            sub_category="Masters of the Universe Vintage",
+            variant_name="Wave 1",
+            release_year=1982,
+            retail_price=5.99,
+            is_vintage=True,
+        )
+        all_origins = [
+            p_owned,
+            p_wished_sk,
+            p_deluxe_ba,
+            p_hm_2021_100,
+            p_hm_2021_19_ref,
+            p_hm_2021_no_retail,
+            p_hm_2021_14,
+            p_hm_2020,
+            p_hm_no_year,
+        ]
+        db.add_all(all_origins + [p_vintage])
+        db.flush()
+
+        db.add_all([
+            ProductAliasModel(
+                product_id=p_wished_sk.id,
+                source_url="https://www.actionfigure411.com/masters-of-the-universe/origins/origins-action-figures/skeletor-2397.php",
+            ),
+            # David owns Beast Man, wishes Skeletor (not owned yet!), does not own the remaining Origins or Vintage
+            CollectionItemModel(product_id=p_owned.id, owner_id=u1.id, acquired=True),
+            CollectionItemModel(product_id=p_wished_sk.id, owner_id=u1.id, acquired=False),
+            # CollectorB owns ALL Origins items (100% complete Origins edge case)
+            *[CollectionItemModel(product_id=p.id, owner_id=u2.id, acquired=True) for p in all_origins],
+        ])
+        db.commit()
+
+        # Reference Excel provides Year & Detail Link fallback for Battle Armor He-Man and Retail "$19.99" for 2502
+        ref_excel = tmp_path / "ref_motu.xlsx"
+        with pd.ExcelWriter(ref_excel, engine="xlsxwriter") as writer:
+            ws = writer.book.add_worksheet("Origins_Deluxe_Checklist")
+            writer.sheets["Origins_Deluxe_Checklist"] = ws
+            ws.merge_range(0, 0, 0, len(EXCEL_COLUMNS) - 1, "Origins Deluxe Checklist")
+            pd.DataFrame(
+                [
+                    {col: "" for col in EXCEL_COLUMNS}
+                    | {
+                        "Adquirido": "No",
+                        "Name": "Battle Armor He-Man",
+                        "Wave": "Deluxe 1",
+                        "Year": 2021,
+                        "Retail": "$19.99",
+                        "Detail Link": "https://www.actionfigure411.com/masters-of-the-universe/origins/origins-deluxe/he-man-battle-armor-deluxe-2419.php",
+                        "Figure ID": 2419,
+                    },
+                    {col: "" for col in EXCEL_COLUMNS}
+                    | {
+                        "Adquirido": "No",
+                        "Name": "He-Man",
+                        "Wave": "Deluxe Wave",
+                        "Year": 2021,
+                        "Retail": "$19.99",
+                        "Detail Link": "https://www.actionfigure411.com/masters-of-the-universe/origins/origins-deluxe/he-man-2502.php",
+                        "Figure ID": 2502,
+                    },
+                ],
+                columns=EXCEL_COLUMNS,
+            ).to_excel(writer, sheet_name="Origins_Deluxe_Checklist", startrow=1, index=False)
+
+        out_u1 = tmp_path / "unacquired_david.xlsx"
+        CatalogExcelService.export_unacquired_origins_excel_from_db(
+            db, out_u1, user_id=u1.id, reference_excel_path=ref_excel
+        )
+
+        wb1 = openpyxl.load_workbook(out_u1, data_only=True)
+        try:
+            # Strictly 1 single worksheet with exact 4 columns (no Retail column leaked)
+            assert wb1.sheetnames == [UNACQUIRED_SHEET_NAME]
+            ws = wb1[UNACQUIRED_SHEET_NAME]
+            assert [ws.cell(2, c).value for c in range(1, ws.max_column + 1)] == UNACQUIRED_EXCEL_COLUMNS
+
+            rows = [
+                {UNACQUIRED_EXCEL_COLUMNS[c - 1]: ws.cell(r, c).value for c in range(1, 5)}
+                for r in range(3, ws.max_row + 1)
+                if ws.cell(r, 1).value
+            ]
+            # Beast Man (owned) and Vintage Beast Man (vintage) must be excluded; 8 unacquired Origins rows remain
+            assert len(rows) == 8
+            assert all(r["Name"] not in ("Beast Man", "Vintage Beast Man") for r in rows)
+
+            # Verify exact global ordering: Name (asc) -> Year (asc numeric, blank last) -> Retail (asc numeric, blank last)
+            expected_order = [
+                ("Battle Armor He-Man", "Deluxe 1", 2021),
+                ("He-Man", "Wave 1", 2020),        # 2020 before 2021
+                ("He-Man", "Wave 2", 2021),        # 2021, $14.99
+                ("He-Man", "Deluxe Wave", 2021),   # 2021, $19.99 via template fallback (< $100.00 numerically!)
+                ("He-Man", "Exclusive Pack", 2021),# 2021, $100.00
+                ("He-Man", "Promo", 2021),         # 2021, missing retail last
+                ("He-Man", "TBA", None),           # missing Year last
+                ("Skeletor", "1", 2020),           # wishlist (acquired=False) included
+            ]
+            actual_order = [
+                (r["Name"], str(r["Wave"]), int(r["Year"]) if r["Year"] not in (None, "") else None)
+                for r in rows
+            ]
+            assert actual_order == expected_order
+
+            # Verify clickable hyperlinks on Detail Link column (row 3 = Battle Armor He-Man, row 10 = Skeletor)
+            expected_ba_link = "https://www.actionfigure411.com/masters-of-the-universe/origins/origins-deluxe/he-man-battle-armor-deluxe-2419.php"
+            assert rows[0]["Detail Link"] == expected_ba_link
+            assert ws.cell(3, 4).hyperlink is not None
+            assert ws.cell(3, 4).hyperlink.target == expected_ba_link
+
+            expected_sk_link = "https://www.actionfigure411.com/masters-of-the-universe/origins/origins-action-figures/skeletor-2397.php"
+            assert rows[-1]["Detail Link"] == expected_sk_link
+            assert ws.cell(3 + len(rows) - 1, 4).hyperlink is not None
+            assert ws.cell(3 + len(rows) - 1, 4).hyperlink.target == expected_sk_link
+        finally:
+            wb1.close()
+
+        # 100%-complete Origins collection still yields 1 valid worksheet with headers and 0 data rows
+        out_u2 = tmp_path / "unacquired_complete.xlsx"
+        CatalogExcelService.export_unacquired_origins_excel_from_db(
+            db, out_u2, user_id=u2.id, reference_excel_path=ref_excel
+        )
+        wb2 = openpyxl.load_workbook(out_u2, data_only=True)
+        try:
+            assert wb2.sheetnames == [UNACQUIRED_SHEET_NAME]
+            ws_empty = wb2[UNACQUIRED_SHEET_NAME]
+            assert [ws_empty.cell(2, c).value for c in range(1, ws_empty.max_column + 1)] == UNACQUIRED_EXCEL_COLUMNS
+            data_rows = [ws_empty.cell(r, 1).value for r in range(3, ws_empty.max_row + 1) if ws_empty.cell(r, 1).value]
+            assert data_rows == []
+        finally:
+            wb2.close()
+
+
+def test_api_guardian_export_unacquired_origins_auth_and_idor(client, monkeypatch, tmp_path):
+    import io
+    import src.interfaces.api.routers.collection as collection_router_mod
+    from src.interfaces.api.deps import create_access_token, invalidate_user_auth_cache
+
+    # 1. Unauthenticated download is blocked (401)
+    unauth = client.get("/api/guardian/export/excel/unacquired")
+    assert unauth.status_code == 401
+
+    # 2. Register isolated users & seed Modern (Origins) + Vintage items so test is 100% standalone
+    alpha_acc = {"username": "UnacqAlpha", "email": "unacqalpha@test.com", "password": "alpha-password-123"}
+    beta_acc = {"username": "UnacqBeta", "email": "unacqbeta@test.com", "password": "beta-password-123"}
+    for acc in (alpha_acc, beta_acc):
+        r = client.post("/api/auth/register", json=acc)
+        assert r.status_code in (200, 400), r.text
+
+    alpha_login = client.post("/api/auth/login", json={"email": alpha_acc["email"], "password": alpha_acc["password"]}).json()
+    beta_login = client.post("/api/auth/login", json={"email": beta_acc["email"], "password": beta_acc["password"]}).json()
+    alpha_id = alpha_login["user"]["id"]
+    beta_id = beta_login["user"]["id"]
+
+    with collection_router_mod.SessionCloud() as db:
+        alpha_user = db.query(UserModel).filter(UserModel.id == alpha_id).one()
+        alpha_user.role = "admin"
+
+        p_alpha_owned = ProductModel(
+            name="Unacq He-Man Alpha",
+            figure_id="93011",
+            sub_category="Origins",
+            variant_name="Wave 1",
+            release_year=2020,
+            is_vintage=False,
+        )
+        p_beta_owned = ProductModel(
+            name="Unacq Skeletor Beta",
+            figure_id="93012",
+            sub_category="Origins",
+            variant_name="Wave 2",
+            release_year=2021,
+            is_vintage=False,
+        )
+        p_unacq = ProductModel(
+            name="Unacquired Origins Sentinel",
+            figure_id="93001",
+            sub_category="Origins",
+            variant_name="Wave 14",
+            release_year=2024,
+            is_vintage=False,
+        )
+        p_vint = ProductModel(
+            name="Unacquired Vintage Ghost",
+            figure_id="93999",
+            sub_category="Masters of the Universe Vintage",
+            variant_name="Wave 4",
+            release_year=1985,
+            is_vintage=True,
+        )
+        db.add_all([p_alpha_owned, p_beta_owned, p_unacq, p_vint])
+        db.flush()
+        db.add_all([
+            ProductAliasModel(
+                product_id=p_unacq.id,
+                source_url="https://www.actionfigure411.com/masters-of-the-universe/origins/origins-action-figures/unacquired-sentinel-93001.php",
+            ),
+            CollectionItemModel(product_id=p_alpha_owned.id, owner_id=alpha_id, acquired=True),
+            # UnacqBeta wishes p_alpha_owned (acquired=False => MUST appear as unacquired) and owns p_beta_owned
+            CollectionItemModel(product_id=p_alpha_owned.id, owner_id=beta_id, acquired=False),
+            CollectionItemModel(product_id=p_beta_owned.id, owner_id=beta_id, acquired=True),
+        ])
+        db.commit()
+
+    invalidate_user_auth_cache(alpha_id)
+    orig_unacq = GuardianService.export_unacquired_origins_to_excel
+
+    def _patched_unacquired(db, uid):
+        user = db.query(UserModel).filter(UserModel.id == uid).first()
+        uname = user.username if user else f"user_{uid}"
+        out = tmp_path / f"No_Adquiridos_Origins_{uname}_20261212.xlsx"
+        CatalogExcelService.export_unacquired_origins_excel_from_db(
+            db,
+            out,
+            user_id=uid,
+            reference_excel_path=None,
+        )
+        return str(out)
+
+    monkeypatch.setattr(GuardianService, "export_unacquired_origins_to_excel", staticmethod(_patched_unacquired))
+
+    def _parse_unacquired_bytes(raw: bytes):
+        wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True)
+        sheetnames = list(wb.sheetnames)
+        headers_seen = None
+        rows = []
+        try:
+            for ws in wb.worksheets:
+                headers = [ws.cell(2, c).value for c in range(1, ws.max_column + 1)]
+                if headers_seen is None:
+                    headers_seen = headers
+                for r in range(3, ws.max_row + 1):
+                    vals = [ws.cell(r, c).value for c in range(1, ws.max_column + 1)]
+                    if any(v not in (None, "") for v in vals):
+                        rows.append(dict(zip(headers, vals)))
+        finally:
+            wb.close()
+        return sheetnames, headers_seen, rows
+
+    beta_headers = {"Authorization": f"Bearer {beta_login['access_token']}"}
+    admin_headers = {"Authorization": f"Bearer {create_access_token(alpha_id, 'admin')}"}
+
+    try:
+        # 3. Viewer trying to pass user_id=alpha_id is forced strictly to UnacqBeta (IDOR blocked)
+        resp_beta = client.get(f"/api/guardian/export/excel/unacquired?user_id={alpha_id}", headers=beta_headers)
+        assert resp_beta.status_code == 200
+        assert "No_Adquiridos_Origins_UnacqBeta_" in resp_beta.headers.get("content-disposition", "")
+        beta_sheets, beta_cols, beta_rows = _parse_unacquired_bytes(resp_beta.content)
+        assert beta_sheets == [UNACQUIRED_SHEET_NAME]
+        assert beta_cols == UNACQUIRED_EXCEL_COLUMNS
+        beta_names = {str(r["Name"]) for r in beta_rows}
+        # UnacqBeta owns Unacq Skeletor Beta (93012), wishes Unacq He-Man Alpha (93011), does not own Sentinel (93001)
+        assert "Unacq Skeletor Beta" not in beta_names
+        assert "Unacq He-Man Alpha" in beta_names
+        assert "Unacquired Origins Sentinel" in beta_names
+        # Vintage must NEVER appear
+        assert "Unacquired Vintage Ghost" not in beta_names
+        # Verify rows are sorted alphabetically by Name (primary key)
+        beta_name_list = [str(r["Name"]).casefold() for r in beta_rows]
+        assert beta_name_list == sorted(beta_name_list)
+
+        sentinel_row = next(r for r in beta_rows if r["Name"] == "Unacquired Origins Sentinel")
+        assert sentinel_row["Wave"] == "Wave 14"
+        assert int(sentinel_row["Year"]) == 2024
+        assert sentinel_row["Detail Link"] == (
+            "https://www.actionfigure411.com/masters-of-the-universe/origins/origins-action-figures/unacquired-sentinel-93001.php"
+        )
+
+        # 4. Admin can export UnacqAlpha's exact unacquired Origins list in a single sorted sheet
+        resp_admin = client.get(f"/api/guardian/export/excel/unacquired?user_id={alpha_id}", headers=admin_headers)
+        assert resp_admin.status_code == 200
+        assert "No_Adquiridos_Origins_UnacqAlpha_" in resp_admin.headers.get("content-disposition", "")
+        admin_sheets, admin_cols, admin_rows = _parse_unacquired_bytes(resp_admin.content)
+        assert admin_sheets == [UNACQUIRED_SHEET_NAME]
+        assert admin_cols == UNACQUIRED_EXCEL_COLUMNS
+        admin_names = {str(r["Name"]) for r in admin_rows}
+        # UnacqAlpha owns Unacq He-Man Alpha (93011) and does NOT own Unacq Skeletor Beta (93012)
+        assert "Unacq He-Man Alpha" not in admin_names
+        assert "Unacq Skeletor Beta" in admin_names
+        assert "Unacquired Origins Sentinel" in admin_names
+        assert "Unacquired Vintage Ghost" not in admin_names
+        admin_name_list = [str(r["Name"]).casefold() for r in admin_rows]
+        assert admin_name_list == sorted(admin_name_list)
+    finally:
+        monkeypatch.setattr(GuardianService, "export_unacquired_origins_to_excel", orig_unacq)
+
 
 

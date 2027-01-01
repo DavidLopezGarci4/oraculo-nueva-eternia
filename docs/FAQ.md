@@ -35,6 +35,7 @@
 * **Efecto Holográfico a 60 FPS:** Las tarjetas cuentan con inclinación 3D y reflejos foil acelerados por variables CSS directas en el navegador, garantizando máxima fluidez sin caídas de frames.
 
 ### ¿Cómo puedo exportar mi inventario?
+* **Excel No Adquiridos (Origins):** Pulsa `Excel No Adquiridos` a la izquierda de `Excel Origins` en **Orbe de Grayskull** para descargar únicamente los artículos de la línea **Origins** que aún no tienes en tu poder en una sola pestaña, incluyendo `Name`, `Wave`, `Year` y `Detail Link` ordenados por `Name`, `Year` y `Retail`.
 * **Exportación a Excel:** Pulsa `Excel Origins` o `Excel Vintage` en el panel principal de **Orbe de Grayskull** (con casilla opcional para incluir columnas personales de precio, fecha de compra, estado, grading y notas).
 * **Bóveda SQLite:** Desde **Configuración > Héroes**, pulsa el icono de base de datos junto al héroe deseado para generar un volcado portátil en base de datos relacional estándar de su inventario.
 
